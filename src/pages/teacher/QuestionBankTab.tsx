@@ -1,0 +1,1279 @@
+import {
+  AlertTriangle,
+  Copy,
+  Edit3,
+  Eye,
+  FileText,
+  Image as ImageIcon,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { GeometryDiagram, GeometryDiagramEditor } from '../../components/GeometryDiagram';
+import { MathEditor } from '../../components/MathEditor';
+import { MathRenderer } from '../../components/MathRenderer';
+import { ProtectedImage } from '../../components/ProtectedImage';
+import { apiFetch } from '../../utils/api';
+import {
+  DIFFICULTY_LABELS,
+  MATH_CHAPTERS_BY_GRADE,
+  QUESTION_TYPE_LABELS,
+  toPersianDigits,
+} from '../../utils/persian';
+
+export interface QuestionItem {
+  id: number;
+  grade: 7 | 8 | 9;
+  chapter: string;
+  lesson: string;
+  topic: string;
+  type: 'descriptive' | 'mcq' | 'fill_blank' | 'true_false' | 'calculation' | 'diagram' | 'matching';
+  difficulty: 'easy' | 'medium' | 'hard';
+  promptHtml: string;
+  imageUrl: string;
+  diagramJson: string;
+  correctAnswer: Record<string, unknown>;
+  gradingRubric: string;
+  solutionExplanation: string;
+  defaultPoints: number;
+  parametricConfig: {
+    enabled: boolean;
+    template: string;
+    variables: Array<{ name: string; min: number; max: number; excludeZero?: boolean }>;
+    answerFormula: string;
+    requireIntegerResult?: boolean;
+  } | null;
+  isArchived: boolean;
+  options: Array<{ id?: number; label: string; isCorrect: boolean }>;
+}
+
+interface DraftReviewItem {
+  selected: boolean;
+  type: QuestionItem['type'];
+  difficulty: QuestionItem['difficulty'];
+  chapter: string;
+  topic: string;
+  promptHtml: string;
+  options: Array<{ label: string; isCorrect: boolean }>;
+  correctAnswerText: string;
+  gradingRubric: string;
+  solutionExplanation: string;
+  defaultPoints: number;
+  needsReview?: boolean;
+  uncertainReason?: string;
+}
+
+export const QuestionBankTab: React.FC<{
+  onCreateExamFromQuestions?: (ids: number[]) => void;
+}> = ({ onCreateExamFromQuestions }) => {
+  const [questions, setQuestions] = useState<QuestionItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // Filters
+  const [filterGrade, setFilterGrade] = useState('all');
+  const [filterType, setFilterType] = useState('all');
+  const [filterDifficulty, setFilterDifficulty] = useState('all');
+  const [searchQ, setSearchQ] = useState('');
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+
+  // Preview modal
+  const [previewItem, setPreviewItem] = useState<QuestionItem | null>(null);
+
+  // Question editor modal
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [qGrade, setQGrade] = useState<7 | 8 | 9>(7);
+  const [qChapter, setQChapter] = useState(MATH_CHAPTERS_BY_GRADE[7][0]);
+  const [qTopic, setQTopic] = useState('');
+  const [qType, setQType] = useState<QuestionItem['type']>('descriptive');
+  const [qDifficulty, setQDifficulty] = useState<QuestionItem['difficulty']>('medium');
+  const [qPrompt, setQPrompt] = useState('');
+  const [qImageUrl, setQImageUrl] = useState('');
+  const [qDiagramJson, setQDiagramJson] = useState('');
+  const [qOptions, setQOptions] = useState<Array<{ label: string; isCorrect: boolean }>>([
+    { label: '', isCorrect: true },
+    { label: '', isCorrect: false },
+    { label: '', isCorrect: false },
+    { label: '', isCorrect: false },
+  ]);
+  const [qCorrectText, setQCorrectText] = useState('');
+  const [qCorrectBool, setQCorrectBool] = useState<'true' | 'false'>('true');
+  const [qMatchingPairs, setQMatchingPairs] = useState<Array<{ left: string; right: string }>>([
+    { left: '', right: '' },
+    { left: '', right: '' },
+  ]);
+  const [qRubric, setQRubric] = useState('');
+  const [qSolution, setQSolution] = useState('');
+  const [qPoints, setQPoints] = useState(2);
+
+  // Parametric variant config
+  const [paramEnabled, setParamEnabled] = useState(false);
+  const [paramTemplate, setParamTemplate] = useState('');
+  const [paramFormula, setParamFormula] = useState('');
+  const [paramVars, setParamVars] = useState<Array<{ name: string; min: number; max: number; excludeZero: boolean }>>([
+    { name: 'a', min: 2, max: 9, excludeZero: true },
+    { name: 'b', min: 1, max: 8, excludeZero: false },
+  ]);
+  const [paramRequireInt, setParamRequireInt] = useState(true);
+
+  // Word/PDF Import & AI Suggest modals
+  const [docImportOpen, setDocImportOpen] = useState(false);
+  const [docGrade, setDocGrade] = useState<7 | 8 | 9>(7);
+  const [docLoading, setDocLoading] = useState(false);
+  const [docDrafts, setDocDrafts] = useState<DraftReviewItem[]>([]);
+
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiGrade, setAiGrade] = useState<7 | 8 | 9>(7);
+  const [aiChapter, setAiChapter] = useState(MATH_CHAPTERS_BY_GRADE[7][0]);
+  const [aiTopic, setAiTopic] = useState('');
+  const [aiType, setAiType] = useState<QuestionItem['type']>('calculation');
+  const [aiDiff, setAiDiff] = useState<QuestionItem['difficulty']>('medium');
+  const [aiCount, setAiCount] = useState(2);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiDrafts, setAiDrafts] = useState<DraftReviewItem[]>([]);
+
+  const loadQuestions = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (filterGrade !== 'all') params.set('grade', filterGrade);
+      if (filterType !== 'all') params.set('type', filterType);
+      if (filterDifficulty !== 'all') params.set('difficulty', filterDifficulty);
+      if (searchQ.trim()) params.set('q', searchQ.trim());
+
+      const res = await apiFetch<{ questions: QuestionItem[] }>(
+        `/api/teacher/questions?${params.toString()}`
+      );
+      setQuestions(res.questions);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در بارگذاری بانک سؤال');
+    } finally {
+      setLoading(false);
+    }
+  }, [filterGrade, filterType, filterDifficulty, searchQ]);
+
+  useEffect(() => {
+    loadQuestions();
+  }, [loadQuestions]);
+
+  const openNewQuestion = () => {
+    setEditingId(null);
+    setQGrade(7);
+    setQChapter(MATH_CHAPTERS_BY_GRADE[7][0]);
+    setQTopic('');
+    setQType('descriptive');
+    setQDifficulty('medium');
+    setQPrompt('');
+    setQImageUrl('');
+    setQDiagramJson('');
+    setQOptions([
+      { label: '', isCorrect: true },
+      { label: '', isCorrect: false },
+      { label: '', isCorrect: false },
+      { label: '', isCorrect: false },
+    ]);
+    setQCorrectText('');
+    setQCorrectBool('true');
+    setQMatchingPairs([
+      { left: '', right: '' },
+      { left: '', right: '' },
+    ]);
+    setQRubric('');
+    setQSolution('');
+    setQPoints(2);
+    setParamEnabled(false);
+    setParamTemplate('');
+    setParamFormula('');
+    setEditorOpen(true);
+  };
+
+  const openEditQuestion = (q: QuestionItem) => {
+    setEditingId(q.id);
+    setQGrade(q.grade);
+    setQChapter(q.chapter);
+    setQTopic(q.topic);
+    setQType(q.type);
+    setQDifficulty(q.difficulty);
+    setQPrompt(q.promptHtml);
+    setQImageUrl(q.imageUrl || '');
+    setQDiagramJson(q.diagramJson || '');
+    setQOptions(
+      q.options?.length
+        ? q.options.map((o) => ({ label: o.label, isCorrect: o.isCorrect }))
+        : [
+            { label: '', isCorrect: true },
+            { label: '', isCorrect: false },
+            { label: '', isCorrect: false },
+            { label: '', isCorrect: false },
+          ]
+    );
+    setQCorrectText(String(q.correctAnswer?.text ?? ''));
+    setQCorrectBool(q.correctAnswer?.value === 'false' ? 'false' : 'true');
+    setQMatchingPairs(
+      Array.isArray(q.correctAnswer?.pairs)
+        ? (q.correctAnswer.pairs as Array<{ left: string; right: string }>)
+        : [
+            { left: '', right: '' },
+            { left: '', right: '' },
+          ]
+    );
+    setQRubric(q.gradingRubric || '');
+    setQSolution(q.solutionExplanation || '');
+    setQPoints(q.defaultPoints || 2);
+    if (q.parametricConfig?.enabled) {
+      setParamEnabled(true);
+      setParamTemplate(q.parametricConfig.template || '');
+      setParamFormula(q.parametricConfig.answerFormula || '');
+      setParamVars(
+        q.parametricConfig.variables.map((v) => ({
+          name: v.name,
+          min: v.min,
+          max: v.max,
+          excludeZero: Boolean(v.excludeZero),
+        }))
+      );
+      setParamRequireInt(Boolean(q.parametricConfig.requireIntegerResult));
+    } else {
+      setParamEnabled(false);
+    }
+    setEditorOpen(true);
+  };
+
+  const handleImageUpload = async (file: File) => {
+    const fd = new FormData();
+    fd.append('image', file);
+    try {
+      const res = await apiFetch<{ url: string }>('/api/teacher/questions/upload-image', {
+        method: 'POST',
+        body: fd,
+      });
+      setQImageUrl(res.url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در بارگذاری تصویر');
+    }
+  };
+
+  const saveQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+
+    let correctAnswer: Record<string, unknown> = {};
+    if (qType === 'true_false') correctAnswer = { value: qCorrectBool };
+    else if (qType === 'matching') correctAnswer = { pairs: qMatchingPairs.filter((p) => p.left.trim() && p.right.trim()) };
+    else if (qType !== 'mcq') correctAnswer = { text: qCorrectText };
+
+    const body = {
+      grade: qGrade,
+      chapter: qChapter,
+      lesson: 'ریاضی',
+      topic: qTopic,
+      type: qType,
+      difficulty: qDifficulty,
+      promptHtml: qPrompt,
+      imageUrl: qImageUrl,
+      diagramJson: qDiagramJson,
+      correctAnswer,
+      gradingRubric: qRubric,
+      solutionExplanation: qSolution,
+      defaultPoints: Number(qPoints) || 2,
+      options: qType === 'mcq' ? qOptions.filter((o) => o.label.trim()) : [],
+      parametricConfig: paramEnabled
+        ? {
+            enabled: true,
+            template: paramTemplate,
+            variables: paramVars,
+            answerFormula: paramFormula,
+            requireIntegerResult: paramRequireInt,
+          }
+        : null,
+    };
+
+    try {
+      if (editingId) {
+        await apiFetch(`/api/teacher/questions/${editingId}`, {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        });
+        setNotice('سؤال با موفقیت ویرایش شد.');
+      } else {
+        await apiFetch('/api/teacher/questions', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        setNotice('سؤال به بانک اضافه شد.');
+      }
+      setEditorOpen(false);
+      await loadQuestions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در ذخیره سؤال');
+    }
+  };
+
+  const duplicateQuestion = async (id: number) => {
+    await apiFetch(`/api/teacher/questions/${id}/duplicate`, { method: 'POST' });
+    setNotice('نسخه کپی سؤال ایجاد شد.');
+    loadQuestions();
+  };
+
+  const deleteQuestion = async (id: number) => {
+    const res = await apiFetch<{ archived?: boolean; message?: string }>(`/api/teacher/questions/${id}`, {
+      method: 'DELETE',
+    });
+    setNotice(res.message || 'سؤال حذف شد.');
+    loadQuestions();
+  };
+
+  const handleDocFileSelect = async (file: File) => {
+    setDocLoading(true);
+    setError('');
+    setDocDrafts([]);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('grade', String(docGrade));
+
+    try {
+      const res = await apiFetch<{
+        drafts: Array<Omit<DraftReviewItem, 'selected'>>;
+      }>('/api/teacher/questions/import-document', {
+        method: 'POST',
+        body: fd,
+      });
+      setDocDrafts(res.drafts.map((d) => ({ ...d, selected: true })));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در استخراج فایل');
+    } finally {
+      setDocLoading(false);
+    }
+  };
+
+  const handleAiGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAiLoading(true);
+    setError('');
+    setAiDrafts([]);
+    try {
+      const res = await apiFetch<{
+        drafts: Array<Omit<DraftReviewItem, 'selected'>>;
+      }>('/api/teacher/questions/ai-suggest', {
+        method: 'POST',
+        body: JSON.stringify({
+          grade: aiGrade,
+          chapter: aiChapter,
+          topic: aiTopic,
+          type: aiType,
+          difficulty: aiDiff,
+          count: aiCount,
+        }),
+      });
+      setAiDrafts(res.drafts.map((d) => ({ ...d, selected: true })));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در تولید پیشنهادی');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const commitReviewedDrafts = async (
+    drafts: DraftReviewItem[],
+    grade: 7 | 8 | 9,
+    closeFn: () => void
+  ) => {
+    const approved = drafts.filter((d) => d.selected && d.promptHtml.trim());
+    if (approved.length === 0) return;
+
+    for (const d of approved) {
+      let correctAnswer: Record<string, unknown> = { text: d.correctAnswerText };
+      if (d.type === 'true_false') {
+        correctAnswer = { value: d.correctAnswerText === 'false' ? 'false' : 'true' };
+      } else if (d.type === 'matching') {
+        const pairs = d.options
+          .map((o) => {
+            const [left, right] = o.label.split('=>').map((s) => s.trim());
+            return left && right ? { left, right } : null;
+          })
+          .filter(Boolean);
+        correctAnswer = { pairs };
+      }
+
+      await apiFetch('/api/teacher/questions', {
+        method: 'POST',
+        body: JSON.stringify({
+          grade,
+          chapter: d.chapter || MATH_CHAPTERS_BY_GRADE[grade][0],
+          lesson: 'ریاضی',
+          topic: d.topic,
+          type: d.type,
+          difficulty: d.difficulty,
+          promptHtml: d.promptHtml,
+          correctAnswer,
+          gradingRubric: d.gradingRubric,
+          solutionExplanation: d.solutionExplanation,
+          defaultPoints: d.defaultPoints || 2,
+          options: d.type === 'mcq' ? d.options : [],
+        }),
+      });
+    }
+    setNotice(`${toPersianDigits(approved.length)} سؤال پس از تأیید شما در بانک ثبت شد.`);
+    closeFn();
+    loadQuestions();
+  };
+
+  return (
+    <div className="space-y-5">
+      {notice && (
+        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice('')} className="text-xs font-semibold underline">
+            بستن
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')} className="text-xs font-semibold underline">
+            بستن
+          </button>
+        </div>
+      )}
+
+      {/* Header & Actions */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">بانک جامع سؤالات ریاضی</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              پشتیبانی از ۷ تیپ سؤال، ویرایشگر فرمول و نمودار، ورود از Word/PDF و پیشنهاد هوشمند
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedIds.length > 0 && onCreateExamFromQuestions && (
+              <button
+                type="button"
+                onClick={() => onCreateExamFromQuestions(selectedIds)}
+                className="min-h-[40px] rounded-xl bg-emerald-700 px-3.5 text-xs font-semibold text-white hover:bg-emerald-800"
+              >
+                ساخت آزمون با {toPersianDigits(selectedIds.length)} سؤال منتخب
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setDocDrafts([]);
+                setDocImportOpen(true);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+            >
+              <FileText className="h-4 w-4 text-blue-700" />
+              ورود از Word / PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAiDrafts([]);
+                setAiModalOpen(true);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+            >
+              <Sparkles className="h-4 w-4 text-amber-600" />
+              پیشنهاد سؤال با هوش مصنوعی
+            </button>
+            <button
+              type="button"
+              onClick={openNewQuestion}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800"
+            >
+              <Plus className="h-4 w-4" />
+              سؤال جدید
+            </button>
+          </div>
+        </div>
+
+        {/* Filters */}
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              placeholder="جست‌وجو در متن سؤال، فصل یا مبحث..."
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white pr-9 pl-3 text-xs focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+          <select
+            value={filterGrade}
+            onChange={(e) => setFilterGrade(e.target.value)}
+            className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+          >
+            <option value="all">همه پایه‌ها</option>
+            <option value="7">پایه هفتم</option>
+            <option value="8">پایه هشتم</option>
+            <option value="9">پایه نهم</option>
+          </select>
+          <select
+            value={filterType}
+            onChange={(e) => setFilterType(e.target.value)}
+            className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+          >
+            <option value="all">همه تیپ‌ها</option>
+            {Object.entries(QUESTION_TYPE_LABELS).map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <select
+            value={filterDifficulty}
+            onChange={(e) => setFilterDifficulty(e.target.value)}
+            className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+          >
+            <option value="all">همه سطوح</option>
+            <option value="easy">آسان</option>
+            <option value="medium">متوسط</option>
+            <option value="hard">دشوار</option>
+          </select>
+        </div>
+
+        {/* Questions List */}
+        <div className="mt-4 divide-y divide-slate-100">
+          {loading ? (
+            <div className="py-10 text-center text-sm text-slate-500">در حال بارگذاری...</div>
+          ) : questions.length === 0 ? (
+            <div className="py-10 text-center text-sm text-slate-500">
+              هنوز سؤالی با این مشخصات در بانک وجود ندارد.
+            </div>
+          ) : (
+            questions.map((q) => {
+              const checked = selectedIds.includes(q.id);
+              return (
+                <div key={q.id} className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedIds((prev) =>
+                          checked ? prev.filter((id) => id !== q.id) : [...prev, q.id]
+                        )
+                      }
+                      className="mt-1 h-4 w-4 rounded border-slate-300"
+                    />
+                    <div className="space-y-1.5 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-semibold text-slate-800">
+                          پایه {toPersianDigits(q.grade)}
+                        </span>
+                        <span>·</span>
+                        <span>{q.chapter}</span>
+                        {q.topic && (
+                          <>
+                            <span>·</span>
+                            <span>{q.topic}</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>{QUESTION_TYPE_LABELS[q.type]}</span>
+                        <span>·</span>
+                        <span>{DIFFICULTY_LABELS[q.difficulty]}</span>
+                        <span>·</span>
+                        <span className="tabular-nums">{toPersianDigits(q.defaultPoints)} نمره</span>
+                        {q.parametricConfig?.enabled && (
+                          <>
+                            <span>·</span>
+                            <span className="text-blue-700 font-medium">پارامتریک (تغییر اعداد)</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-sm text-slate-900">
+                        <MathRenderer content={q.promptHtml} />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(q)}
+                      title="پیش‌نمایش"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100"
+                    >
+                      <Eye className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditQuestion(q)}
+                      title="ویرایش"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100"
+                    >
+                      <Edit3 className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => duplicateQuestion(q.id)}
+                      title="کپی و نسخه جدید"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100"
+                    >
+                      <Copy className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteQuestion(q.id)}
+                      title="حذف / آرشیو"
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* Preview Modal */}
+      {previewItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">پیش‌نمایش سؤال</h3>
+              <button
+                type="button"
+                onClick={() => setPreviewItem(null)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-900"
+              >
+                بستن
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-500">
+              پایه {toPersianDigits(previewItem.grade)} · {previewItem.chapter} · {QUESTION_TYPE_LABELS[previewItem.type]} · {DIFFICULTY_LABELS[previewItem.difficulty]}
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm text-slate-900 space-y-3">
+              <MathRenderer content={previewItem.promptHtml} />
+              {previewItem.imageUrl && (
+                <ProtectedImage
+                  src={previewItem.imageUrl}
+                  alt="تصویر سؤال"
+                  className="max-h-60 rounded-lg border border-slate-200"
+                />
+              )}
+              <GeometryDiagram diagramJson={previewItem.diagramJson} />
+            </div>
+
+            {previewItem.type === 'mcq' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {previewItem.options.map((opt, idx) => (
+                  <div
+                    key={idx}
+                    className={`rounded-xl border p-3 text-sm ${
+                      opt.isCorrect ? 'border-emerald-300 bg-emerald-50 font-semibold' : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    {toPersianDigits(idx + 1)}) <MathRenderer content={opt.label} />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {previewItem.solutionExplanation && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 text-xs leading-6 text-slate-800">
+                <strong className="block mb-1 text-blue-900">راه‌حل و توضیح پاسخ:</strong>
+                <MathRenderer content={previewItem.solutionExplanation} />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Question Editor Modal */}
+      {editorOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={saveQuestion}
+            className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">
+                {editingId ? 'ویرایش سؤال ریاضی' : 'افزودن سؤال جدید به بانک'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+              >
+                انصراف
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">پایه تحصیلی</label>
+                <select
+                  value={qGrade}
+                  onChange={(e) => {
+                    const g = Number(e.target.value) as 7 | 8 | 9;
+                    setQGrade(g);
+                    setQChapter(MATH_CHAPTERS_BY_GRADE[g][0]);
+                  }}
+                  className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                >
+                  <option value={7}>پایه هفتم</option>
+                  <option value={8}>پایه هشتم</option>
+                  <option value={9}>پایه نهم</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">فصل کتاب ریاضی</label>
+                <select
+                  value={qChapter}
+                  onChange={(e) => setQChapter(e.target.value)}
+                  className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                >
+                  {MATH_CHAPTERS_BY_GRADE[qGrade].map((ch) => (
+                    <option key={ch} value={ch}>
+                      {ch}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">مبحث</label>
+                <input
+                  type="text"
+                  value={qTopic}
+                  onChange={(e) => setQTopic(e.target.value)}
+                  placeholder="مثلاً: جمع اعداد صحیح"
+                  className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">تیپ سؤال</label>
+                <select
+                  value={qType}
+                  onChange={(e) => setQType(e.target.value as QuestionItem['type'])}
+                  className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                >
+                  {Object.entries(QUESTION_TYPE_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">سطح دشواری</label>
+                <select
+                  value={qDifficulty}
+                  onChange={(e) => setQDifficulty(e.target.value as QuestionItem['difficulty'])}
+                  className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
+                >
+                  <option value="easy">آسان</option>
+                  <option value="medium">متوسط</option>
+                  <option value="hard">دشوار</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">بارم پیشنهادی</label>
+                <input
+                  type="number"
+                  step="0.25"
+                  min="0.25"
+                  max="100"
+                  value={qPoints}
+                  onChange={(e) => setQPoints(Number(e.target.value))}
+                  className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-slate-700">متن و فرمول سؤال</label>
+              <MathEditor value={qPrompt} onChange={setQPrompt} rows={3} />
+            </div>
+
+            {/* Question Image + Geometry Diagram */}
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                <ImageIcon className="h-4 w-4 text-blue-700" />
+                <span>درج تصویر برای سؤال</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleImageUpload(f);
+                  }}
+                />
+              </label>
+              {qImageUrl && (
+                <div className="flex items-center gap-2">
+                  <ProtectedImage src={qImageUrl} alt="تصویر سؤال" className="h-12 rounded-lg border" />
+                  <button
+                    type="button"
+                    onClick={() => setQImageUrl('')}
+                    className="text-xs text-rose-600 underline"
+                  >
+                    حذف تصویر
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <GeometryDiagramEditor value={qDiagramJson} onChange={setQDiagramJson} />
+
+            {/* Type-specific Answer Config */}
+            {qType === 'mcq' && (
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs font-semibold text-slate-800">گزینه‌های سؤال تستی (گزینه صحیح را انتخاب کنید):</p>
+                {qOptions.map((opt, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="radio"
+                      name="mcqCorrect"
+                      checked={opt.isCorrect}
+                      onChange={() =>
+                        setQOptions((prev) => prev.map((o, i) => ({ ...o, isCorrect: i === idx })))
+                      }
+                      className="h-4 w-4"
+                    />
+                    <span className="text-xs font-medium w-6">{toPersianDigits(idx + 1)})</span>
+                    <input
+                      type="text"
+                      value={opt.label}
+                      onChange={(e) =>
+                        setQOptions((prev) =>
+                          prev.map((o, i) => (i === idx ? { ...o, label: e.target.value } : o))
+                        )
+                      }
+                      placeholder={`متن گزینه ${toPersianDigits(idx + 1)} (می‌توانید از [[math:...]] استفاده کنید)`}
+                      className="h-9 flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {qType === 'true_false' && (
+              <div className="flex items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                <span className="font-semibold text-slate-800">پاسخ صحیح:</span>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="radio"
+                    checked={qCorrectBool === 'true'}
+                    onChange={() => setQCorrectBool('true')}
+                  />
+                  درست
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="radio"
+                    checked={qCorrectBool === 'false'}
+                    onChange={() => setQCorrectBool('false')}
+                  />
+                  نادرست
+                </label>
+              </div>
+            )}
+
+            {qType === 'matching' && (
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-800">جفت‌های وصل‌کردنی:</span>
+                  <button
+                    type="button"
+                    onClick={() => setQMatchingPairs((p) => [...p, { left: '', right: '' }])}
+                    className="text-xs font-semibold text-blue-700 hover:underline"
+                  >
+                    + افزودن ردیف
+                  </button>
+                </div>
+                {qMatchingPairs.map((pair, idx) => (
+                  <div key={idx} className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={pair.left}
+                      onChange={(e) =>
+                        setQMatchingPairs((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, left: e.target.value } : item))
+                        )
+                      }
+                      placeholder="ستون اول (مثلاً √۱۶)"
+                      className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={pair.right}
+                      onChange={(e) =>
+                        setQMatchingPairs((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, right: e.target.value } : item))
+                        )
+                      }
+                      placeholder="پاسخ متناظر (مثلاً ۴)"
+                      className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(qType === 'fill_blank' || qType === 'calculation' || qType === 'descriptive' || qType === 'diagram') && (
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  {qType === 'fill_blank' ? 'پاسخ دقیق جای خالی' : 'پاسخ کلیدی / عددی نهایی'}
+                </label>
+                <input
+                  type="text"
+                  value={qCorrectText}
+                  onChange={(e) => setQCorrectText(e.target.value)}
+                  placeholder="مثلاً: 12 یا 3/4"
+                  className="h-10 w-full rounded-xl border border-slate-300 px-3 text-xs"
+                />
+              </div>
+            )}
+
+            {/* Safe Parametric Variant Config */}
+            {(qType === 'mcq' || qType === 'calculation' || qType === 'fill_blank') && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={paramEnabled}
+                    onChange={(e) => setParamEnabled(e.target.checked)}
+                    className="h-4 w-4"
+                  />
+                  فعال‌سازی تغییر هوشمند اعداد برای تولید نسخه‌های متفاوت آزمون (اختیاری)
+                </label>
+                {paramEnabled && (
+                  <div className="space-y-2 pt-1 text-xs">
+                    <p className="text-slate-600">
+                      متغیرها را با <code className="bg-white px-1 rounded">{'{a}'}</code> و <code className="bg-white px-1 rounded">{'{b}'}</code> در الگوی متن بنویسید تا پاسخ صحیح به‌طور خودکار و معتبر محاسبه شود.
+                    </p>
+                    <input
+                      type="text"
+                      value={paramTemplate}
+                      onChange={(e) => setParamTemplate(e.target.value)}
+                      placeholder="الگوی سؤال: حاصل عبارت {a}x + {b} به ازای x = 2 چقدر است؟"
+                      className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3"
+                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={paramFormula}
+                        onChange={(e) => setParamFormula(e.target.value)}
+                        placeholder="فرمول پاسخ صحیح: a * 2 + b"
+                        className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-left font-mono"
+                      />
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={paramRequireInt}
+                          onChange={(e) => setParamRequireInt(e.target.checked)}
+                        />
+                        نتیجه حتماً عدد صحیح باشد
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {paramVars.map((v, idx) => (
+                        <div key={idx} className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white p-1.5">
+                          <span className="font-mono font-bold">{v.name}:</span>
+                          <input
+                            type="number"
+                            value={v.min}
+                            onChange={(e) =>
+                              setParamVars((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, min: Number(e.target.value) } : item))
+                              )
+                            }
+                            className="w-14 rounded border border-slate-200 px-1 py-0.5 text-center"
+                          />
+                          <span>تا</span>
+                          <input
+                            type="number"
+                            value={v.max}
+                            onChange={(e) =>
+                              setParamVars((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, max: Number(e.target.value) } : item))
+                              )
+                            }
+                            className="w-14 rounded border border-slate-200 px-1 py-0.5 text-center"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">معیار تصحیح و بارم جزئی</label>
+                <textarea
+                  rows={2}
+                  value={qRubric}
+                  onChange={(e) => setQRubric(e.target.value)}
+                  placeholder="مثلاً: نوشتن فرمول ۰/۵، جایگذاری ۰/۵، پاسخ نهایی ۱ نمره"
+                  className="w-full rounded-xl border border-slate-300 p-2.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">راه‌حل و توضیح برای دانش‌آموز</label>
+                <textarea
+                  rows={2}
+                  value={qSolution}
+                  onChange={(e) => setQSolution(e.target.value)}
+                  placeholder="توضیح گام‌به‌گام که پس از انتشار نتایج به دانش‌آموز نمایش داده می‌شود"
+                  className="w-full rounded-xl border border-slate-300 p-2.5 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                className="h-10 rounded-xl border border-slate-300 px-4 text-xs font-medium text-slate-700"
+              >
+                انصراف
+              </button>
+              <button
+                type="submit"
+                className="h-10 rounded-xl bg-blue-700 px-6 text-xs font-semibold text-white hover:bg-blue-800"
+              >
+                ثبت در بانک سؤال
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Word / PDF Import Modal */}
+      {docImportOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">استخراج سؤال از فایل Word و PDF</h3>
+              <button type="button" onClick={() => setDocImportOpen(false)} className="text-xs font-semibold text-slate-500">
+                بستن
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <select
+                value={docGrade}
+                onChange={(e) => setDocGrade(Number(e.target.value) as 7 | 8 | 9)}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                <option value={7}>پایه هفتم</option>
+                <option value={8}>پایه هشتم</option>
+                <option value={9}>پایه نهم</option>
+              </select>
+
+              <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800">
+                <FileText className="h-4 w-4" />
+                <span>{docLoading ? 'در حال تحلیل و استخراج...' : 'انتخاب فایل .docx یا .pdf'}</span>
+                <input
+                  type="file"
+                  accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  disabled={docLoading}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleDocFileSelect(f);
+                  }}
+                />
+              </label>
+            </div>
+
+            {docDrafts.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  هیچ سؤالی بدون تأیید شما وارد بانک نمی‌شود. موارد علامت‌خورده را پیش از ثبت بررسی و اصلاح کنید:
+                </p>
+                {docDrafts.map((d, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-200 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                        <input
+                          type="checkbox"
+                          checked={d.selected}
+                          onChange={(e) =>
+                            setDocDrafts((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, selected: e.target.checked } : item))
+                            )
+                          }
+                        />
+                        سؤال {toPersianDigits(idx + 1)} ({QUESTION_TYPE_LABELS[d.type]})
+                      </label>
+                      {d.needsReview && (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          نیازمند بررسی: {d.uncertainReason || 'فرمول یا تصویر نیازمند بازبینی'}
+                        </span>
+                      )}
+                    </div>
+                    <MathEditor
+                      compact
+                      rows={2}
+                      value={d.promptHtml}
+                      onChange={(val) =>
+                        setDocDrafts((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, promptHtml: val } : item))
+                        )
+                      }
+                    />
+                  </div>
+                ))}
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => commitReviewedDrafts(docDrafts, docGrade, () => setDocImportOpen(false))}
+                    className="h-10 rounded-xl bg-emerald-700 px-5 text-xs font-semibold text-white hover:bg-emerald-800"
+                  >
+                    تأیید و افزودن موارد منتخب به بانک سؤال
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* AI Question Suggestion Modal */}
+      {aiModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-bold text-slate-900">تولید پیشنهادی سؤال ریاضی با هوش مصنوعی</h3>
+              <button type="button" onClick={() => setAiModalOpen(false)} className="text-xs font-semibold text-slate-500">
+                بستن
+              </button>
+            </div>
+
+            <form onSubmit={handleAiGenerate} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <select
+                value={aiGrade}
+                onChange={(e) => {
+                  const g = Number(e.target.value) as 7 | 8 | 9;
+                  setAiGrade(g);
+                  setAiChapter(MATH_CHAPTERS_BY_GRADE[g][0]);
+                }}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                <option value={7}>پایه هفتم</option>
+                <option value={8}>پایه هشتم</option>
+                <option value={9}>پایه نهم</option>
+              </select>
+              <select
+                value={aiChapter}
+                onChange={(e) => setAiChapter(e.target.value)}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                {MATH_CHAPTERS_BY_GRADE[aiGrade].map((ch) => (
+                  <option key={ch} value={ch}>
+                    {ch}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={aiTopic}
+                onChange={(e) => setAiTopic(e.target.value)}
+                placeholder="مبحث دقیق (اختیاری)"
+                className="h-10 rounded-xl border border-slate-300 px-3 text-xs"
+              />
+              <select
+                value={aiType}
+                onChange={(e) => setAiType(e.target.value as QuestionItem['type'])}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                {Object.entries(QUESTION_TYPE_LABELS).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={aiDiff}
+                onChange={(e) => setAiDiff(e.target.value as QuestionItem['difficulty'])}
+                className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+              >
+                <option value="easy">آسان</option>
+                <option value="medium">متوسط</option>
+                <option value="hard">دشوار</option>
+              </select>
+              <button
+                type="submit"
+                disabled={aiLoading}
+                className="h-10 rounded-xl bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                {aiLoading ? 'در حال تولید...' : `تولید ${toPersianDigits(aiCount)} سؤال پیشنهادی`}
+              </button>
+            </form>
+
+            {aiDrafts.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-600">
+                  این سؤالات فقط پیشنهادی هستند؛ پیش از ورود به بانک می‌توانید متن و پاسخ را ویرایش کنید:
+                </p>
+                {aiDrafts.map((d, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-200 p-3.5 space-y-2">
+                    <label className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={d.selected}
+                        onChange={(e) =>
+                          setAiDrafts((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, selected: e.target.checked } : item))
+                          )
+                        }
+                      />
+                      پیش‌نویس {toPersianDigits(idx + 1)}
+                    </label>
+                    <MathEditor
+                      compact
+                      rows={2}
+                      value={d.promptHtml}
+                      onChange={(val) =>
+                        setAiDrafts((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, promptHtml: val } : item))
+                        )
+                      }
+                    />
+                    {d.solutionExplanation && (
+                      <div className="rounded-lg bg-slate-50 p-2 text-xs text-slate-700">
+                        <strong>راه‌حل پیشنهادی:</strong> <MathRenderer content={d.solutionExplanation} />
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => commitReviewedDrafts(aiDrafts, aiGrade, () => setAiModalOpen(false))}
+                    className="h-10 rounded-xl bg-emerald-700 px-5 text-xs font-semibold text-white hover:bg-emerald-800"
+                  >
+                    تأیید و ثبت در بانک سؤال
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

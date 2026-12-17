@@ -1,0 +1,6 @@
+{
+  "name": "آزمون‌یار ریاضی",
+  "description": "سامانه جامع برگزاری آزمون آنلاین ریاضی ویژه پایه‌های هفتم، هشتم و نهم با پشتیبانی آفلاین، ویرایشگر فرمول ریاضی و تصحیح هوشمند.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
