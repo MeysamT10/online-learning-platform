@@ -5,10 +5,12 @@ import {
   ClipboardList,
   KeyRound,
   LogOut,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import React, { useState } from 'react';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
+import { ThemeToggle } from '../../components/ThemeToggle';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetch } from '../../utils/api';
 import { ClassesStudentsTab } from './ClassesStudentsTab';
@@ -16,8 +18,9 @@ import { ExamsTab } from './ExamsTab';
 import { GradingTab } from './GradingTab';
 import { QuestionBankTab } from './QuestionBankTab';
 import { ReportsSettingsTab } from './ReportsSettingsTab';
+import { SmartExamBuilderTab } from './SmartExamBuilderTab';
 
-type TeacherTab = 'classes' | 'questions' | 'exams' | 'grading' | 'reports';
+type TeacherTab = 'classes' | 'questions' | 'smart_builder' | 'exams' | 'grading' | 'reports';
 
 export const TeacherDashboard: React.FC = () => {
   const { user, settings, logout } = useAuth();
@@ -33,6 +36,7 @@ export const TeacherDashboard: React.FC = () => {
   const navItems: Array<{ id: TeacherTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'classes', label: 'کلاس‌ها و دانش‌آموزان', icon: Users },
     { id: 'questions', label: 'بانک سؤالات', icon: BookOpen },
+    { id: 'smart_builder', label: 'آزمون‌ساز هوشمند', icon: Sparkles },
     { id: 'exams', label: 'آزمون‌ها و نظارت', icon: ClipboardList },
     { id: 'grading', label: 'تصحیح و نتایج', icon: CheckSquare },
     { id: 'reports', label: 'گزارش‌ها و تنظیمات', icon: BarChart3 },
@@ -70,6 +74,7 @@ export const TeacherDashboard: React.FC = () => {
 
           <div className="flex items-center gap-2 shrink-0">
             <span className="hidden sm:inline text-xs text-slate-600">{user?.fullName}</span>
+            <ThemeToggle />
             <PWAInstallButton />
             <button
               type="button"
@@ -127,6 +132,9 @@ export const TeacherDashboard: React.FC = () => {
                 setActiveTab('exams');
               }}
             />
+          )}
+          {activeTab === 'smart_builder' && (
+            <SmartExamBuilderTab onExamCreatedOnline={() => setActiveTab('exams')} />
           )}
           {activeTab === 'exams' && (
             <ExamsTab

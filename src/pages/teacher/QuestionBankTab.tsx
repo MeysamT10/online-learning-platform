@@ -6,6 +6,7 @@ import {
   FileText,
   Image as ImageIcon,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -22,6 +23,14 @@ import {
   QUESTION_TYPE_LABELS,
   toPersianDigits,
 } from '../../utils/persian';
+import { PdfSourcesPanel } from './question-bank/PdfSourcesPanel';
+import { ReviewQueuePanel } from './question-bank/ReviewQueuePanel';
+import {
+  APPROVAL_STATUS_LABELS,
+  BankStats,
+  CurriculumChapter,
+  SOURCE_TYPE_LABELS,
+} from './question-bank/types';
 
 export interface QuestionItem {
   id: number;
@@ -46,6 +55,16 @@ export interface QuestionItem {
     requireIntegerResult?: boolean;
   } | null;
   isArchived: boolean;
+  approvalStatus?: string;
+  sourceType?: string;
+  sourceDocumentId?: number | null;
+  sourceDocumentTitle?: string;
+  sourcePageNumber?: number | null;
+  sourcePageImageUrl?: string;
+  needsReview?: boolean;
+  uncertainReason?: string;
+  duplicateOfId?: number | null;
+  duplicateSimilarity?: number;
   options: Array<{ id?: number; label: string; isCorrect: boolean }>;
 }
 
@@ -73,10 +92,18 @@ export const QuestionBankTab: React.FC<{
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  const [subTab, setSubTab] = useState<'approved' | 'pending' | 'sources' | 'archive'>('approved');
+  const [bankStats, setBankStats] = useState<BankStats | null>(null);
+  const [chapters, setChapters] = useState<CurriculumChapter[]>([]);
+  const [reviewSourceDocId, setReviewSourceDocId] = useState<number | null>(null);
+  const [archiveQuestions, setArchiveQuestions] = useState<QuestionItem[]>([]);
+
   // Filters
   const [filterGrade, setFilterGrade] = useState('all');
+  const [filterChapter, setFilterChapter] = useState('all');
   const [filterType, setFilterType] = useState('all');
   const [filterDifficulty, setFilterDifficulty] = useState('all');
+  const [filterSourceType, setFilterSourceType] = useState('all');
   const [searchQ, setSearchQ] = useState('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
 
@@ -136,17 +163,33 @@ export const QuestionBankTab: React.FC<{
   const [aiLoading, setAiLoading] = useState(false);
   const [aiDrafts, setAiDrafts] = useState<DraftReviewItem[]>([]);
 
+  const loadBankMeta = useCallback(async () => {
+    try {
+      const [statsRes, chapRes] = await Promise.all([
+        apiFetch<BankStats>('/api/teacher/bank/stats'),
+        apiFetch<{ chapters: CurriculumChapter[] }>('/api/teacher/bank/chapters'),
+      ]);
+      setBankStats(statsRes);
+      setChapters(chapRes.chapters);
+    } catch {
+      // keep existing UI operational even if metadata call fails transiently
+    }
+  }, []);
+
   const loadQuestions = useCallback(async () => {
     setLoading(true);
     try {
       const params = new URLSearchParams();
+      params.set('approvalStatus', 'approved');
       if (filterGrade !== 'all') params.set('grade', filterGrade);
+      if (filterChapter !== 'all') params.set('chapter', filterChapter);
       if (filterType !== 'all') params.set('type', filterType);
       if (filterDifficulty !== 'all') params.set('difficulty', filterDifficulty);
+      if (filterSourceType !== 'all') params.set('sourceType', filterSourceType);
       if (searchQ.trim()) params.set('q', searchQ.trim());
 
       const res = await apiFetch<{ questions: QuestionItem[] }>(
-        `/api/teacher/questions?${params.toString()}`
+        `/api/teacher/bank/questions?${params.toString()}`
       );
       setQuestions(res.questions);
     } catch (err) {
@@ -154,11 +197,36 @@ export const QuestionBankTab: React.FC<{
     } finally {
       setLoading(false);
     }
-  }, [filterGrade, filterType, filterDifficulty, searchQ]);
+  }, [filterGrade, filterChapter, filterType, filterDifficulty, filterSourceType, searchQ]);
+
+  const loadArchiveAndRejected = useCallback(async () => {
+    try {
+      const [archRes, rejRes] = await Promise.all([
+        apiFetch<{ questions: QuestionItem[] }>('/api/teacher/bank/questions?archived=1&approvalStatus=all'),
+        apiFetch<{ questions: QuestionItem[] }>('/api/teacher/bank/questions?approvalStatus=rejected'),
+      ]);
+      const seen = new Set<number>();
+      const merged: QuestionItem[] = [];
+      for (const q of [...archRes.questions, ...rejRes.questions]) {
+        if (!seen.has(q.id)) {
+          seen.add(q.id);
+          merged.push(q);
+        }
+      }
+      setArchiveQuestions(merged);
+    } catch {
+      setArchiveQuestions([]);
+    }
+  }, []);
 
   useEffect(() => {
-    loadQuestions();
-  }, [loadQuestions]);
+    loadBankMeta();
+  }, [loadBankMeta]);
+
+  useEffect(() => {
+    if (subTab === 'approved') loadQuestions();
+    if (subTab === 'archive') loadArchiveAndRejected();
+  }, [subTab, loadQuestions, loadArchiveAndRejected]);
 
   const openNewQuestion = () => {
     setEditingId(null);
@@ -380,7 +448,8 @@ export const QuestionBankTab: React.FC<{
   const commitReviewedDrafts = async (
     drafts: DraftReviewItem[],
     grade: 7 | 8 | 9,
-    closeFn: () => void
+    closeFn: () => void,
+    sourceType: 'ai_generated' | 'pdf_extracted' = 'pdf_extracted'
   ) => {
     const approved = drafts.filter((d) => d.selected && d.promptHtml.trim());
     if (approved.length === 0) return;
@@ -414,12 +483,28 @@ export const QuestionBankTab: React.FC<{
           solutionExplanation: d.solutionExplanation,
           defaultPoints: d.defaultPoints || 2,
           options: d.type === 'mcq' ? d.options : [],
+          sourceType,
+          approvalStatus: 'pending_review',
+          needsReview: Boolean(d.needsReview || sourceType === 'ai_generated'),
+          uncertainReason: d.uncertainReason || (sourceType === 'ai_generated' ? 'پیشنهاد تولیدشده توسط هوش مصنوعی — پیش از استفاده در آزمون بازبینی کنید.' : ''),
         }),
       });
     }
-    setNotice(`${toPersianDigits(approved.length)} سؤال پس از تأیید شما در بانک ثبت شد.`);
+    setNotice(`${toPersianDigits(approved.length)} سؤال وارد صف «در انتظار تأیید» شد.`);
     closeFn();
+    setSubTab('pending');
+    loadBankMeta();
     loadQuestions();
+  };
+
+  const restoreQuestion = async (id: number) => {
+    await apiFetch(`/api/teacher/bank/questions/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'restore' }),
+    });
+    setNotice('سؤال بازگردانی شد.');
+    loadBankMeta();
+    loadArchiveAndRejected();
   };
 
   return (
@@ -441,13 +526,110 @@ export const QuestionBankTab: React.FC<{
         </div>
       )}
 
-      {/* Header & Actions */}
+      {/* Sub-navigation for Smart Question Bank */}
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-2">
+        {([
+          { id: 'approved', label: 'سؤالات تأییدشده', count: bankStats?.approved ?? questions.length },
+          { id: 'pending', label: 'در انتظار تأیید', count: bankStats?.pending ?? 0, highlight: (bankStats?.pending || 0) > 0 },
+          { id: 'sources', label: 'منابع PDF و پردازش', count: bankStats?.sourceDocsCount ?? 0 },
+          { id: 'archive', label: 'آرشیو و ردشده‌ها', count: (bankStats?.archived || 0) + (bankStats?.rejected || 0) },
+        ] as const).map((t) => {
+          const active = subTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`inline-flex h-10 items-center gap-2 rounded-xl px-4 text-xs font-semibold transition ${
+                active
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span>{t.label}</span>
+              <span
+                className={`tabular-nums rounded-md px-1.5 py-0.5 text-[11px] ${
+                  active
+                    ? 'bg-white/20 text-white'
+                    : 'highlight' in t && t.highlight
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {toPersianDigits(t.count)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {subTab === 'sources' && (
+        <PdfSourcesPanel
+          chapters={chapters}
+          onChaptersChanged={loadBankMeta}
+          onDataChanged={loadBankMeta}
+          onGoToReviewForDoc={(docId) => {
+            setReviewSourceDocId(docId);
+            setSubTab('pending');
+          }}
+        />
+      )}
+
+      {subTab === 'pending' && (
+        <ReviewQueuePanel
+          sourceDocFilter={reviewSourceDocId}
+          onClearSourceDocFilter={() => setReviewSourceDocId(null)}
+          onEditQuestion={openEditQuestion}
+          onStatsChanged={() => {
+            loadBankMeta();
+            loadQuestions();
+          }}
+        />
+      )}
+
+      {subTab === 'archive' && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+          <h3 className="text-sm font-bold text-slate-900">سؤالات آرشیوشده و ردشده</h3>
+          {archiveQuestions.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500">موردی در آرشیو یا ردشده‌ها وجود ندارد.</p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {archiveQuestions.map((q) => (
+                <div key={q.id} className="py-3 flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <div className="text-[11px] text-slate-500">
+                      #{toPersianDigits(q.id)} · پایه {toPersianDigits(q.grade)} · {q.chapter} ·{' '}
+                      <span className="font-semibold text-rose-700">
+                        {q.isArchived ? 'آرشیوشده' : APPROVAL_STATUS_LABELS[q.approvalStatus || 'rejected']}
+                      </span>
+                    </div>
+                    <div className="text-sm text-slate-800">
+                      <MathRenderer content={q.promptHtml} />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => restoreQuestion(q.id)}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-700"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    بازگردانی
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Header & Actions (Approved Bank View) */}
+      {subTab === 'approved' && (
       <div className="rounded-2xl border border-slate-200 bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
           <div>
-            <h2 className="text-base font-bold text-slate-900">بانک جامع سؤالات ریاضی</h2>
+            <h2 className="text-base font-bold text-slate-900">بانک جامع سؤالات ریاضی (تأییدشده)</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              پشتیبانی از ۷ تیپ سؤال، ویرایشگر فرمول و نمودار، ورود از Word/PDF و پیشنهاد هوشمند
+              فقط سؤالات تأییدشده در این بخش نمایش داده می‌شوند و مجاز به ورود در آزمون‌ساز هوشمند هستند.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -462,14 +644,22 @@ export const QuestionBankTab: React.FC<{
             )}
             <button
               type="button"
+              onClick={() => setSubTab('sources')}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+            >
+              <FileText className="h-4 w-4 text-blue-700" />
+              بارگذاری PDF چندصفحه‌ای
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setDocDrafts([]);
                 setDocImportOpen(true);
               }}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
             >
-              <FileText className="h-4 w-4 text-blue-700" />
-              ورود از Word / PDF
+              <FileText className="h-4 w-4 text-slate-600" />
+              ورود سریع Word
             </button>
             <button
               type="button"
@@ -537,6 +727,28 @@ export const QuestionBankTab: React.FC<{
             <option value="medium">متوسط</option>
             <option value="hard">دشوار</option>
           </select>
+          <select
+            value={filterChapter}
+            onChange={(e) => setFilterChapter(e.target.value)}
+            className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs max-w-[200px]"
+          >
+            <option value="all">همه فصل‌ها</option>
+            {chapters
+              .filter((c) => filterGrade === 'all' || String(c.grade) === filterGrade)
+              .map((c) => (
+                <option key={c.id} value={c.title}>{c.title}</option>
+              ))}
+          </select>
+          <select
+            value={filterSourceType}
+            onChange={(e) => setFilterSourceType(e.target.value)}
+            className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
+          >
+            <option value="all">همه منابع</option>
+            <option value="manual">دستی (معلم)</option>
+            <option value="pdf_extracted">استخراج از PDF</option>
+            <option value="ai_generated">پیشنهاد هوش مصنوعی</option>
+          </select>
         </div>
 
         {/* Questions List */}
@@ -588,6 +800,21 @@ export const QuestionBankTab: React.FC<{
                             <span className="text-blue-700 font-medium">پارامتریک (تغییر اعداد)</span>
                           </>
                         )}
+                        {q.sourceType && (
+                          <>
+                            <span>·</span>
+                            <span>{SOURCE_TYPE_LABELS[q.sourceType] || q.sourceType}</span>
+                          </>
+                        )}
+                        {q.sourceDocumentTitle && (
+                          <>
+                            <span>·</span>
+                            <span className="text-blue-700">
+                              {q.sourceDocumentTitle}
+                              {q.sourcePageNumber ? ` (ص ${toPersianDigits(q.sourcePageNumber)})` : ''}
+                            </span>
+                          </>
+                        )}
                       </div>
                       <div className="text-sm text-slate-900">
                         <MathRenderer content={q.promptHtml} />
@@ -635,6 +862,7 @@ export const QuestionBankTab: React.FC<{
           )}
         </div>
       </div>
+      )}
 
       {/* Preview Modal */}
       {previewItem && (
@@ -1140,7 +1368,7 @@ export const QuestionBankTab: React.FC<{
                 <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => commitReviewedDrafts(docDrafts, docGrade, () => setDocImportOpen(false))}
+                    onClick={() => commitReviewedDrafts(docDrafts, docGrade, () => setDocImportOpen(false), 'pdf_extracted')}
                     className="h-10 rounded-xl bg-emerald-700 px-5 text-xs font-semibold text-white hover:bg-emerald-800"
                   >
                     تأیید و افزودن موارد منتخب به بانک سؤال
@@ -1263,7 +1491,7 @@ export const QuestionBankTab: React.FC<{
                 <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => commitReviewedDrafts(aiDrafts, aiGrade, () => setAiModalOpen(false))}
+                    onClick={() => commitReviewedDrafts(aiDrafts, aiGrade, () => setAiModalOpen(false), 'ai_generated')}
                     className="h-10 rounded-xl bg-emerald-700 px-5 text-xs font-semibold text-white hover:bg-emerald-800"
                   >
                     تأیید و ثبت در بانک سؤال

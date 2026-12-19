@@ -20,6 +20,7 @@ import {
   executeBackupRestore,
 } from '../backup.ts';
 import { DATA_DIR, db, getStorageInfo, UPLOAD_DIR } from '../db.ts';
+import { findDuplicateMatches } from '../duplicateDetection.ts';
 import {
   getEffectiveSessionDeadlineMs,
   getServerRemainingSeconds,
@@ -529,9 +530,14 @@ router.get('/questions', (req, res) => {
   const difficulty = req.query.difficulty ? String(req.query.difficulty).trim() : '';
   const search = req.query.q ? `%${String(req.query.q).trim()}%` : '';
   const includeArchived = req.query.archived === '1';
+  const approvalStatus = req.query.approvalStatus ? String(req.query.approvalStatus).trim() : 'approved';
 
   let sql = `SELECT * FROM questions WHERE (? = 1 OR is_archived = 0)`;
   const params: unknown[] = [includeArchived ? 1 : 0];
+  if (approvalStatus !== 'all') {
+    sql += ` AND approval_status = ?`;
+    params.push(approvalStatus);
+  }
   if (grade) {
     sql += ` AND grade = ?`;
     params.push(grade);
@@ -574,6 +580,15 @@ router.get('/questions', (req, res) => {
     defaultPoints: r.default_points,
     parametricConfig: r.parametric_json ? JSON.parse(String(r.parametric_json)) : null,
     isArchived: Boolean(r.is_archived),
+    approvalStatus: String(r.approval_status || 'approved'),
+    sourceType: String(r.source_type || 'manual'),
+    sourceDocumentId: r.source_document_id ? Number(r.source_document_id) : null,
+    sourcePageNumber: r.source_page_number ? Number(r.source_page_number) : null,
+    sourcePageImageUrl: String(r.source_page_image_url || ''),
+    needsReview: Boolean(r.needs_review),
+    uncertainReason: String(r.uncertain_reason || ''),
+    duplicateOfId: r.duplicate_of_id ? Number(r.duplicate_of_id) : null,
+    duplicateSimilarity: Number(r.duplicate_similarity || 0),
     options: optionsStmt.all(r.id).map((o: unknown) => {
       const opt = o as { id: number; option_order: number; label: string; is_correct: number };
       return { id: opt.id, order: opt.option_order, label: opt.label, isCorrect: Boolean(opt.is_correct) };
@@ -607,6 +622,10 @@ const questionSchema = z.object({
     )
     .optional()
     .default([]),
+  sourceType: z.enum(['manual', 'ai_generated', 'pdf_extracted']).optional(),
+  approvalStatus: z.enum(['approved', 'pending_review', 'rejected']).optional(),
+  needsReview: z.boolean().optional(),
+  uncertainReason: z.string().max(1000).optional(),
 });
 
 router.post('/questions', (req, res) => {
@@ -617,11 +636,25 @@ router.post('/questions', (req, res) => {
   }
 
   const d = parsed.data;
+  const sourceType = d.sourceType || 'manual';
+  const approvalStatus = d.approvalStatus || (sourceType === 'ai_generated' ? 'pending_review' : 'approved');
+  const dup = findDuplicateMatches(db, {
+    grade: d.grade,
+    promptHtml: d.promptHtml,
+    options: d.options,
+  });
+  const isLikelyDup = Boolean(dup.bestMatch && dup.bestMatch.similarity >= 0.72);
+  const needsReview = d.needsReview ? 1 : isLikelyDup ? 1 : 0;
+
   const questionId = db.transaction(() => {
     const info = db
       .prepare(
-        `INSERT INTO questions (grade, chapter, lesson, topic, type, difficulty, prompt_html, image_url, diagram_json, correct_answer_json, grading_rubric, solution_explanation, default_points, parametric_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO questions (
+           grade, chapter, lesson, topic, type, difficulty, prompt_html, image_url, diagram_json,
+           correct_answer_json, grading_rubric, solution_explanation, default_points, parametric_json,
+           approval_status, source_type, needs_review, uncertain_reason,
+           content_hash, normalized_text, math_signature, duplicate_of_id, duplicate_similarity
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.grade,
@@ -637,7 +670,16 @@ router.post('/questions', (req, res) => {
         d.gradingRubric,
         d.solutionExplanation,
         d.defaultPoints,
-        d.parametricConfig ? JSON.stringify(d.parametricConfig) : ''
+        d.parametricConfig ? JSON.stringify(d.parametricConfig) : '',
+        approvalStatus,
+        sourceType,
+        needsReview,
+        d.uncertainReason || '',
+        dup.contentHash,
+        dup.normalizedText,
+        dup.mathSignature,
+        dup.bestMatch ? dup.bestMatch.questionId : null,
+        dup.bestMatch ? dup.bestMatch.similarity : 0
       );
 
     const qId = Number(info.lastInsertRowid);
@@ -649,10 +691,23 @@ router.post('/questions', (req, res) => {
         optStmt.run(qId, idx, opt.label, opt.isCorrect ? 1 : 0);
       });
     }
+    db.prepare(
+      `INSERT INTO question_revisions (question_id, actor_profile_id, action, summary, snapshot_json)
+       VALUES (?, ?, 'created', ?, ?)`
+    ).run(
+      qId,
+      req.user!.profileId,
+      sourceType === 'ai_generated' ? 'پیشنهاد هوش مصنوعی (در انتظار تأیید)' : 'ثبت دستی توسط معلم',
+      JSON.stringify({ grade: d.grade, chapter: d.chapter, type: d.type, difficulty: d.difficulty })
+    );
     return qId;
   })();
 
-  res.status(201).json({ id: questionId });
+  res.status(201).json({
+    id: questionId,
+    approvalStatus,
+    duplicateMatches: dup.matches,
+  });
 });
 
 router.put('/questions/:id', (req, res) => {
@@ -664,12 +719,21 @@ router.put('/questions/:id', (req, res) => {
 
   const qId = Number(req.params.id);
   const d = parsed.data;
+  const dup = findDuplicateMatches(db, {
+    grade: d.grade,
+    promptHtml: d.promptHtml,
+    options: d.options,
+    excludeId: qId,
+  });
+
   db.transaction(() => {
     db.prepare(
       `UPDATE questions
        SET grade = ?, chapter = ?, lesson = ?, topic = ?, type = ?, difficulty = ?,
            prompt_html = ?, image_url = ?, diagram_json = ?, correct_answer_json = ?,
            grading_rubric = ?, solution_explanation = ?, default_points = ?, parametric_json = ?,
+           content_hash = ?, normalized_text = ?, math_signature = ?,
+           duplicate_of_id = ?, duplicate_similarity = ?,
            updated_at = datetime('now')
        WHERE id = ?`
     ).run(
@@ -687,6 +751,11 @@ router.put('/questions/:id', (req, res) => {
       d.solutionExplanation,
       d.defaultPoints,
       d.parametricConfig ? JSON.stringify(d.parametricConfig) : '',
+      dup.contentHash,
+      dup.normalizedText,
+      dup.mathSignature,
+      dup.bestMatch ? dup.bestMatch.questionId : null,
+      dup.bestMatch ? dup.bestMatch.similarity : 0,
       qId
     );
 
@@ -699,9 +768,17 @@ router.put('/questions/:id', (req, res) => {
         optStmt.run(qId, idx, opt.label, opt.isCorrect ? 1 : 0);
       });
     }
+    db.prepare(
+      `INSERT INTO question_revisions (question_id, actor_profile_id, action, summary, snapshot_json)
+       VALUES (?, ?, 'updated', 'ویرایش متن یا تنظیمات سؤال', ?)`
+    ).run(
+      qId,
+      req.user!.profileId,
+      JSON.stringify({ grade: d.grade, chapter: d.chapter, type: d.type, difficulty: d.difficulty, defaultPoints: d.defaultPoints })
+    );
   })();
 
-  res.json({ ok: true });
+  res.json({ ok: true, duplicateMatches: dup.matches });
 });
 
 router.post('/questions/:id/duplicate', (req, res) => {

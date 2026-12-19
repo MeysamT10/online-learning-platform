@@ -33,7 +33,7 @@ export const GeometryDiagram: React.FC<{ diagramJson?: string; className?: strin
   if (!data || !Array.isArray(data.shapes) || data.shapes.length === 0) return null;
 
   return (
-    <div dir="ltr" className={`inline-block rounded-lg border border-slate-200 bg-white p-2 ${className}`}>
+    <div dir="ltr" className={`geometry-canvas inline-block rounded-lg border border-slate-200 bg-white p-2 ${className}`}>
       <svg viewBox="0 0 320 220" className="h-44 w-full max-w-[320px]">
         {/* Coordinate grid */}
         {data.mode === 'coordinate' && (

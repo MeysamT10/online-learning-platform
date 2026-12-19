@@ -6,6 +6,8 @@ import { createServer as createViteServer } from 'vite';
 import { authenticateRequest } from './server/auth.ts';
 import { checkpointAndCloseDatabase, db, initializeDatabase, UPLOAD_DIR } from './server/db.ts';
 import authRoutes from './server/routes/auth.ts';
+import examBuilderRoutes from './server/routes/examBuilder.ts';
+import questionBankRoutes from './server/routes/questionBank.ts';
 import studentRoutes from './server/routes/student.ts';
 import teacherRoutes from './server/routes/teacher.ts';
 import { detectImageTypeFromFile } from './server/uploadSecurity.ts';
@@ -24,6 +26,8 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/teacher/bank', questionBankRoutes);
+app.use('/api/teacher/exam-builder', examBuilderRoutes);
 app.use('/api/teacher', teacherRoutes);
 app.use('/api/student', studentRoutes);
 

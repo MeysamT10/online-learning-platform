@@ -6,10 +6,39 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const disableHmr = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      ...(disableHmr
+        ? [
+            {
+              name: 'disable-vite-hmr-client-ws',
+              apply: 'serve' as const,
+              enforce: 'post' as const,
+              transform(code: string, id: string) {
+                const normalizedId = id.replace(/\\/g, '/');
+                if (
+                  normalizedId.includes('vite/dist/client/client.mjs') ||
+                  normalizedId.endsWith('/@vite/client')
+                ) {
+                  return code
+                    .replace(
+                      /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
+                      '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+                    )
+                    .replace(
+                      /setupForwardConsoleHandler\(transport,\s*forwardConsole\);?/g,
+                      '/* Console forwarding disabled via DISABLE_HMR=true */'
+                    );
+                }
+                return null;
+              },
+            },
+          ]
+        : []),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
@@ -115,8 +144,9 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      hmr: !disableHmr,
+      ws: disableHmr ? false : {},
+      watch: disableHmr ? null : {},
     },
   };
 });

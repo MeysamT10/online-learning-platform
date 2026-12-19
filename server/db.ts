@@ -276,6 +276,211 @@ export function initializeDatabase(targetDb: Database.Database = db): void {
     targetDb.exec(`ALTER TABLE answers ADD COLUMN client_version INTEGER NOT NULL DEFAULT 0`);
   }
 
+  // Schema migrations tracker
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS curriculum_chapters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grade INTEGER NOT NULL CHECK (grade IN (7, 8, 9)),
+      lesson TEXT NOT NULL DEFAULT 'ریاضی',
+      chapter_order INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL,
+      topics_json TEXT NOT NULL DEFAULT '[]',
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (grade, lesson, title)
+    );
+
+    CREATE TABLE IF NOT EXISTS source_documents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      stored_path TEXT NOT NULL,
+      sha256_hash TEXT NOT NULL UNIQUE,
+      size_bytes INTEGER NOT NULL,
+      page_count INTEGER NOT NULL DEFAULT 0,
+      grade INTEGER NOT NULL CHECK (grade IN (7, 8, 9)),
+      lesson TEXT NOT NULL DEFAULT 'ریاضی',
+      chapter TEXT NOT NULL DEFAULT '',
+      topic TEXT NOT NULL DEFAULT '',
+      doc_kind TEXT NOT NULL DEFAULT 'unknown' CHECK (doc_kind IN ('text', 'scanned', 'mixed', 'unknown')),
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      uploaded_by_profile_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (uploaded_by_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS pdf_import_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_document_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'completed', 'completed_with_errors', 'failed', 'paused')),
+      total_pages INTEGER NOT NULL DEFAULT 0,
+      processed_pages INTEGER NOT NULL DEFAULT 0,
+      failed_pages INTEGER NOT NULL DEFAULT 0,
+      extracted_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      progress_percent INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT DEFAULT '',
+      created_by_profile_id INTEGER,
+      started_at TEXT,
+      finished_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (source_document_id) REFERENCES source_documents(id) ON DELETE CASCADE,
+      FOREIGN KEY (created_by_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS pdf_import_job_pages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id INTEGER NOT NULL,
+      source_document_id INTEGER NOT NULL,
+      page_number INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+      has_digital_text INTEGER NOT NULL DEFAULT 0,
+      used_ocr INTEGER NOT NULL DEFAULT 0,
+      page_image_path TEXT DEFAULT '',
+      extracted_count INTEGER NOT NULL DEFAULT 0,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (job_id) REFERENCES pdf_import_jobs(id) ON DELETE CASCADE,
+      FOREIGN KEY (source_document_id) REFERENCES source_documents(id) ON DELETE CASCADE,
+      UNIQUE (job_id, page_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS question_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      question_id INTEGER NOT NULL,
+      actor_profile_id INTEGER,
+      action TEXT NOT NULL,
+      summary TEXT DEFAULT '',
+      snapshot_json TEXT DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+      FOREIGN KEY (actor_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS exam_blueprints (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      grade INTEGER NOT NULL CHECK (grade IN (7, 8, 9)),
+      lesson TEXT NOT NULL DEFAULT 'ریاضی',
+      exam_kind TEXT NOT NULL DEFAULT 'custom' CHECK (exam_kind IN ('continuous', 'term1', 'term2', 'custom')),
+      total_points REAL NOT NULL DEFAULT 20,
+      duration_minutes INTEGER NOT NULL DEFAULT 45,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      selected_questions_json TEXT NOT NULL DEFAULT '[]',
+      is_template INTEGER NOT NULL DEFAULT 0,
+      header_school_name TEXT DEFAULT '',
+      header_teacher_name TEXT DEFAULT '',
+      header_instructions TEXT DEFAULT '',
+      created_by_profile_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (created_by_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+    );
+  `);
+
+  // Non-destructive additive columns on questions table
+  const questionCols = new Set(
+    (targetDb.pragma('table_info(questions)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  const additiveQuestionCols: Array<[string, string]> = [
+    ['approval_status', `TEXT NOT NULL DEFAULT 'approved'`],
+    ['source_type', `TEXT NOT NULL DEFAULT 'manual'`],
+    ['source_document_id', `INTEGER`],
+    ['source_page_number', `INTEGER`],
+    ['source_page_image_url', `TEXT DEFAULT ''`],
+    ['needs_review', `INTEGER NOT NULL DEFAULT 0`],
+    ['uncertain_reason', `TEXT DEFAULT ''`],
+    ['content_hash', `TEXT DEFAULT ''`],
+    ['normalized_text', `TEXT DEFAULT ''`],
+    ['math_signature', `TEXT DEFAULT ''`],
+    ['duplicate_of_id', `INTEGER`],
+    ['duplicate_similarity', `REAL DEFAULT 0`],
+    ['review_note', `TEXT DEFAULT ''`],
+  ];
+  for (const [colName, colDef] of additiveQuestionCols) {
+    if (!questionCols.has(colName)) {
+      targetDb.exec(`ALTER TABLE questions ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
+
+  targetDb.exec(`
+    CREATE INDEX IF NOT EXISTS idx_questions_approval_grade ON questions(approval_status, grade, chapter);
+    CREATE INDEX IF NOT EXISTS idx_questions_content_hash ON questions(content_hash);
+    CREATE INDEX IF NOT EXISTS idx_questions_source_doc ON questions(source_document_id, source_page_number);
+    CREATE INDEX IF NOT EXISTS idx_pdf_jobs_doc ON pdf_import_jobs(source_document_id);
+    CREATE INDEX IF NOT EXISTS idx_pdf_job_pages_job ON pdf_import_job_pages(job_id, status);
+    CREATE INDEX IF NOT EXISTS idx_question_revisions_q ON question_revisions(question_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_exam_blueprints_grade ON exam_blueprints(grade, exam_kind);
+    CREATE INDEX IF NOT EXISTS idx_curriculum_grade ON curriculum_chapters(grade, lesson, chapter_order);
+  `);
+
+  // Seed dynamic curriculum chapters once (non-destructive)
+  const chapterCount = (
+    targetDb.prepare(`SELECT COUNT(*) AS cnt FROM curriculum_chapters`).get() as { cnt: number }
+  ).cnt;
+  if (chapterCount === 0) {
+    const defaults: Array<{ grade: 7 | 8 | 9; chapters: string[] }> = [
+      {
+        grade: 7,
+        chapters: [
+          'فصل ۱: راهبردهای حل مسئله',
+          'فصل ۲: عددهای صحیح',
+          'فصل ۳: جبر و معادله',
+          'فصل ۴: هندسه و استدلال',
+          'فصل ۵: شمارنده‌ها و اعداد اول',
+          'فصل ۶: سطح و حجم',
+          'فصل ۷: توان و جذر',
+          'فصل ۸: بردار و مختصات',
+          'فصل ۹: آمار و احتمال',
+        ],
+      },
+      {
+        grade: 8,
+        chapters: [
+          'فصل ۱: عددهای صحیح و گویا',
+          'فصل ۲: عددهای اول',
+          'فصل ۳: چندضلعی‌ها',
+          'فصل ۴: جبر و معادله',
+          'فصل ۵: بردار و مختصات',
+          'فصل ۶: مثلث',
+          'فصل ۷: توان و جذر',
+          'فصل ۸: آمار و احتمال',
+          'فصل ۹: دایره',
+        ],
+      },
+      {
+        grade: 9,
+        chapters: [
+          'فصل ۱: مجموعه‌ها',
+          'فصل ۲: عددهای حقیقی',
+          'فصل ۳: استدلال و اثبات در هندسه',
+          'فصل ۴: توان و ریشه',
+          'فصل ۵: عبارت‌های جبری',
+          'فصل ۶: خط و معادله‌های خطی',
+          'فصل ۷: عبارت‌های گویا',
+          'فصل ۸: حجم و مساحت',
+        ],
+      },
+    ];
+    const insertChap = targetDb.prepare(
+      `INSERT OR IGNORE INTO curriculum_chapters (grade, lesson, chapter_order, title, topics_json) VALUES (?, 'ریاضی', ?, ?, '[]')`
+    );
+    for (const g of defaults) {
+      g.chapters.forEach((title, idx) => insertChap.run(g.grade, idx + 1, title));
+    }
+  }
+
+  targetDb
+    .prepare(`INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)`)
+    .run('v2_smart_question_bank_and_exam_builder');
+
   const teacherCountRow = targetDb
     .prepare(`SELECT COUNT(*) AS cnt FROM profiles WHERE role = 'teacher'`)
     .get() as { cnt: number };

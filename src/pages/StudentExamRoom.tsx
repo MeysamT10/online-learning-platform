@@ -18,6 +18,7 @@ import { GeometryDiagram } from '../components/GeometryDiagram';
 import { MathEditor } from '../components/MathEditor';
 import { MathRenderer } from '../components/MathRenderer';
 import { ProtectedImage } from '../components/ProtectedImage';
+import { ThemeToggle } from '../components/ThemeToggle';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import { apiFetch, uploadFileWithProgress } from '../utils/api';
 import {
@@ -737,6 +738,7 @@ export const StudentExamRoom: React.FC<{
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <ThemeToggle compact />
             {remainingSeconds !== null && (
               <div
                 className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold tabular-nums ${

@@ -1,6 +1,7 @@
 import { KeyRound, Lock, LogIn, ShieldAlert, ShieldCheck, User } from 'lucide-react';
 import React, { useState } from 'react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { ThemeToggle } from '../components/ThemeToggle';
 import { AuthUser, useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/api';
 
@@ -41,8 +42,11 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-8">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm">
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-8 dark:bg-slate-950">
+      <div className="fixed left-4 top-4 z-20">
+        <ThemeToggle />
+      </div>
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-col items-center text-center">
           {settings.logoDataUrl ? (
             <img

@@ -22,6 +22,34 @@ export const BACKUP_TABLE_COLUMNS: Record<string, string[]> = {
   ],
   classes: ['id', 'name', 'grade', 'academic_year', 'is_archived', 'created_at'],
   students: ['id', 'profile_id', 'class_id', 'student_code', 'created_at'],
+  curriculum_chapters: [
+    'id',
+    'grade',
+    'lesson',
+    'chapter_order',
+    'title',
+    'topics_json',
+    'is_archived',
+    'created_at',
+  ],
+  source_documents: [
+    'id',
+    'title',
+    'original_name',
+    'stored_path',
+    'sha256_hash',
+    'size_bytes',
+    'page_count',
+    'grade',
+    'lesson',
+    'chapter',
+    'topic',
+    'doc_kind',
+    'is_archived',
+    'uploaded_by_profile_id',
+    'created_at',
+    'updated_at',
+  ],
   questions: [
     'id',
     'grade',
@@ -39,6 +67,19 @@ export const BACKUP_TABLE_COLUMNS: Record<string, string[]> = {
     'default_points',
     'parametric_json',
     'is_archived',
+    'approval_status',
+    'source_type',
+    'source_document_id',
+    'source_page_number',
+    'source_page_image_url',
+    'needs_review',
+    'uncertain_reason',
+    'content_hash',
+    'normalized_text',
+    'math_signature',
+    'duplicate_of_id',
+    'duplicate_similarity',
+    'review_note',
     'created_at',
     'updated_at',
   ],
@@ -157,6 +198,63 @@ export const BACKUP_TABLE_COLUMNS: Record<string, string[]> = {
     'checksum',
     'notes',
     'created_at',
+  ],
+  pdf_import_jobs: [
+    'id',
+    'source_document_id',
+    'status',
+    'total_pages',
+    'processed_pages',
+    'failed_pages',
+    'extracted_count',
+    'duplicate_count',
+    'progress_percent',
+    'last_error',
+    'created_by_profile_id',
+    'started_at',
+    'finished_at',
+    'updated_at',
+  ],
+  pdf_import_job_pages: [
+    'id',
+    'job_id',
+    'source_document_id',
+    'page_number',
+    'status',
+    'has_digital_text',
+    'used_ocr',
+    'page_image_path',
+    'extracted_count',
+    'attempt_count',
+    'error_message',
+    'updated_at',
+  ],
+  question_revisions: [
+    'id',
+    'question_id',
+    'actor_profile_id',
+    'action',
+    'summary',
+    'snapshot_json',
+    'created_at',
+  ],
+  exam_blueprints: [
+    'id',
+    'title',
+    'grade',
+    'lesson',
+    'exam_kind',
+    'total_points',
+    'duration_minutes',
+    'config_json',
+    'selected_questions_json',
+    'is_template',
+    'header_school_name',
+    'header_teacher_name',
+    'header_instructions',
+    'created_by_profile_id',
+    'created_at',
+    'updated_at',
   ],
 };
 
@@ -586,6 +684,37 @@ export async function executeBackupRestore(params: {
           if (!expectedQFile.startsWith(stagingUploadsDir + path.sep) || !fs.existsSync(expectedQFile)) {
             throw new RestoreValidationError(`فایل تصویر سؤال ارجاع‌شده در پشتیبان موجود نیست: ${relQPath}`);
           }
+        }
+      }
+    }
+
+    // Validate source_documents.stored_path against staging uploads
+    const sourceDocRows = parsed.data.source_documents || [];
+    for (const doc of sourceDocRows) {
+      const sp = String(doc.stored_path || '').replace(/\\/g, '/');
+      if (!isSafeRelativeUploadPath(sp)) {
+        throw new RestoreValidationError('مسیر فایل PDF منبع در پشتیبان نامعتبر است.');
+      }
+      if (includesUploads || isZip) {
+        const expectedDoc = path.resolve(stagingUploadsDir, sp);
+        if (!expectedDoc.startsWith(stagingUploadsDir + path.sep) || !fs.existsSync(expectedDoc)) {
+          throw new RestoreValidationError(`فایل PDF منبع ارجاع‌شده در پشتیبان موجود نیست: ${sp}`);
+        }
+      }
+    }
+
+    // Validate pdf_import_job_pages.page_image_path (optional, validate if present)
+    const jobPageRows = parsed.data.pdf_import_job_pages || [];
+    for (const jp of jobPageRows) {
+      const pp = String(jp.page_image_path || '').trim().replace(/\\/g, '/');
+      if (!pp) continue;
+      if (!isSafeRelativeUploadPath(pp)) {
+        throw new RestoreValidationError('مسیر تصویر صفحه PDF در پشتیبان نامعتبر است.');
+      }
+      if (includesUploads || isZip) {
+        const expectedPageImg = path.resolve(stagingUploadsDir, pp);
+        if (!expectedPageImg.startsWith(stagingUploadsDir + path.sep) || !fs.existsSync(expectedPageImg)) {
+          throw new RestoreValidationError(`تصویر صفحه PDF ارجاع‌شده در پشتیبان موجود نیست: ${pp}`);
         }
       }
     }

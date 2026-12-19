@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { ThemeToggle } from '../components/ThemeToggle';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/api';
 import {
@@ -250,6 +251,7 @@ export const StudentDashboard: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <ThemeToggle compact />
             <PWAInstallButton />
             <button
               type="button"
