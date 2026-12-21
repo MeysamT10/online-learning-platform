@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import fs from 'fs';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import * as XLSX from 'xlsx';
 import { z } from 'zod';
@@ -16,9 +17,24 @@ import {
 } from '../auth.ts';
 import {
   collectUploadFiles,
-  createBackupZipArchive,
+  createBackupZipToFile,
   executeBackupRestore,
 } from '../backup.ts';
+import {
+  getAutoBackupStatus,
+  isAutoBackupRunning,
+  reverifyAutoBackup,
+  resolveAutoBackupZipPath,
+  runAutomatedBackup,
+} from '../autoBackup.ts';
+import {
+  applyApprovedRosterMerge,
+  APPROVED_MERGE_SPEC,
+} from '../rosterMergeApply.ts';
+import {
+  previewRosterMergeFromBackup,
+  RosterMergeValidationError,
+} from '../rosterMergePreview.ts';
 import { DATA_DIR, db, getStorageInfo, UPLOAD_DIR } from '../db.ts';
 import { findDuplicateMatches } from '../duplicateDetection.ts';
 import {
@@ -53,6 +69,31 @@ const backupRestoreStorage = multer.diskStorage({
 const backupRestoreUpload = multer({
   storage: backupRestoreStorage,
   limits: { fileSize: 200 * 1024 * 1024 },
+});
+
+const rosterMergePreviewStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    const tmpDir = path.join(os.tmpdir(), 'azmoonyar_merge_uploads');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    cb(null, tmpDir);
+  },
+  filename: (_req, _file, cb) => {
+    cb(null, `merge_preview_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.zip`);
+  },
+});
+
+const rosterMergePreviewUpload = multer({
+  storage: rosterMergePreviewStorage,
+  limits: { fileSize: 200 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const lower = (file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (lower.endsWith('.zip') || mime.includes('zip')) {
+      cb(null, true);
+    } else {
+      cb(new RosterMergeValidationError('فقط فایل با فرمت ZIP پذیرفته می‌شود.'));
+    }
+  },
 });
 
 const questionImageStorage = multer.diskStorage({
@@ -563,37 +604,60 @@ router.get('/questions', (req, res) => {
   const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   const optionsStmt = db.prepare(`SELECT id, option_order, label, is_correct FROM question_options WHERE question_id = ? ORDER BY option_order ASC`);
 
-  const questions = rows.map((r) => ({
-    id: r.id,
-    grade: r.grade,
-    chapter: r.chapter,
-    lesson: r.lesson,
-    topic: r.topic,
-    type: r.type,
-    difficulty: r.difficulty,
-    promptHtml: r.prompt_html,
-    imageUrl: r.image_url,
-    diagramJson: r.diagram_json,
-    correctAnswer: JSON.parse(String(r.correct_answer_json || '{}')),
-    gradingRubric: r.grading_rubric,
-    solutionExplanation: r.solution_explanation,
-    defaultPoints: r.default_points,
-    parametricConfig: r.parametric_json ? JSON.parse(String(r.parametric_json)) : null,
-    isArchived: Boolean(r.is_archived),
-    approvalStatus: String(r.approval_status || 'approved'),
-    sourceType: String(r.source_type || 'manual'),
-    sourceDocumentId: r.source_document_id ? Number(r.source_document_id) : null,
-    sourcePageNumber: r.source_page_number ? Number(r.source_page_number) : null,
-    sourcePageImageUrl: String(r.source_page_image_url || ''),
-    needsReview: Boolean(r.needs_review),
-    uncertainReason: String(r.uncertain_reason || ''),
-    duplicateOfId: r.duplicate_of_id ? Number(r.duplicate_of_id) : null,
-    duplicateSimilarity: Number(r.duplicate_similarity || 0),
-    options: optionsStmt.all(r.id).map((o: unknown) => {
-      const opt = o as { id: number; option_order: number; label: string; is_correct: number };
-      return { id: opt.id, order: opt.option_order, label: opt.label, isCorrect: Boolean(opt.is_correct) };
-    }),
-  }));
+  const questions = rows.map((r) => {
+    const correctAnswer = JSON.parse(String(r.correct_answer_json || '{}')) as Record<string, unknown>;
+    const primaryUrl = String(r.image_url || '');
+    const rawMedia = Array.isArray(correctAnswer.media)
+      ? (correctAnswer.media as Array<Record<string, unknown>>)
+      : [];
+    const images = rawMedia
+      .filter((m) => typeof m?.url === 'string' && String(m.url).startsWith('/api/question-images/'))
+      .map((m) => ({
+        url: String(m.url),
+        description: String(m.description || ''),
+        placement: (m.placement === 'before' || m.placement === 'inline' ? m.placement : 'after') as
+          | 'before'
+          | 'after'
+          | 'inline',
+        confidence: Number.isFinite(Number(m.confidence)) ? Number(m.confidence) : 100,
+      }));
+    if (primaryUrl && !images.some((img) => img.url === primaryUrl)) {
+      images.unshift({ url: primaryUrl, description: '', placement: 'after', confidence: 100 });
+    }
+    return {
+      id: r.id,
+      grade: r.grade,
+      chapter: r.chapter,
+      lesson: r.lesson,
+      topic: r.topic,
+      type: r.type,
+      difficulty: r.difficulty,
+      promptHtml: r.prompt_html,
+      imageUrl: primaryUrl || images[0]?.url || '',
+      images,
+      chapterMeta: correctAnswer.chapterMeta || null,
+      diagramJson: r.diagram_json,
+      correctAnswer,
+      gradingRubric: r.grading_rubric,
+      solutionExplanation: r.solution_explanation,
+      defaultPoints: r.default_points,
+      parametricConfig: r.parametric_json ? JSON.parse(String(r.parametric_json)) : null,
+      isArchived: Boolean(r.is_archived),
+      approvalStatus: String(r.approval_status || 'approved'),
+      sourceType: String(r.source_type || 'manual'),
+      sourceDocumentId: r.source_document_id ? Number(r.source_document_id) : null,
+      sourcePageNumber: r.source_page_number ? Number(r.source_page_number) : null,
+      sourcePageImageUrl: String(r.source_page_image_url || ''),
+      needsReview: Boolean(r.needs_review),
+      uncertainReason: String(r.uncertain_reason || ''),
+      duplicateOfId: r.duplicate_of_id ? Number(r.duplicate_of_id) : null,
+      duplicateSimilarity: Number(r.duplicate_similarity || 0),
+      options: optionsStmt.all(r.id).map((o: unknown) => {
+        const opt = o as { id: number; option_order: number; label: string; is_correct: number };
+        return { id: opt.id, order: opt.option_order, label: opt.label, isCorrect: Boolean(opt.is_correct) };
+      }),
+    };
+  });
 
   res.json({ questions });
 });
@@ -626,6 +690,18 @@ const questionSchema = z.object({
   approvalStatus: z.enum(['approved', 'pending_review', 'rejected']).optional(),
   needsReview: z.boolean().optional(),
   uncertainReason: z.string().max(1000).optional(),
+  images: z
+    .array(
+      z.object({
+        url: z.string().max(500),
+        description: z.string().max(300).optional().default(''),
+        placement: z.enum(['before', 'after', 'inline']).optional().default('after'),
+        confidence: z.number().min(0).max(100).optional().default(100),
+      })
+    )
+    .max(12)
+    .optional(),
+  chapterMeta: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 router.post('/questions', (req, res) => {
@@ -646,6 +722,27 @@ router.post('/questions', (req, res) => {
   const isLikelyDup = Boolean(dup.bestMatch && dup.bestMatch.similarity >= 0.72);
   const needsReview = d.needsReview ? 1 : isLikelyDup ? 1 : 0;
 
+  const safeMedia = Array.isArray(d.images)
+    ? d.images.filter((m) => m.url.startsWith('/api/question-images/'))
+    : d.imageUrl && d.imageUrl.startsWith('/api/question-images/')
+    ? [{ url: d.imageUrl, description: '', placement: 'after' as const, confidence: 100 }]
+    : [];
+  const primaryImageUrl = safeMedia[0]?.url || d.imageUrl || '';
+  const mergedCorrectAnswer: Record<string, unknown> = {
+    ...d.correctAnswer,
+    media: safeMedia,
+    chapterMeta: d.chapterMeta || {
+      grade: d.grade,
+      chapter: d.chapter,
+      topic: d.topic,
+      confidence: 100,
+      source: 'teacher_manual',
+      needsReview: false,
+      reason: 'ثبت یا ویرایش مستقیم توسط معلم',
+      secondaryChapters: [],
+    },
+  };
+
   const questionId = db.transaction(() => {
     const info = db
       .prepare(
@@ -664,9 +761,9 @@ router.post('/questions', (req, res) => {
         d.type,
         d.difficulty,
         d.promptHtml,
-        d.imageUrl,
+        primaryImageUrl,
         d.diagramJson,
-        JSON.stringify(d.correctAnswer),
+        JSON.stringify(mergedCorrectAnswer),
         d.gradingRubric,
         d.solutionExplanation,
         d.defaultPoints,
@@ -726,6 +823,52 @@ router.put('/questions/:id', (req, res) => {
     excludeId: qId,
   });
 
+  const existingRow = db
+    .prepare(`SELECT grade, chapter, correct_answer_json FROM questions WHERE id = ?`)
+    .get(qId) as { grade: number; chapter: string; correct_answer_json: string } | undefined;
+  let existingCa: Record<string, unknown> = {};
+  if (existingRow) {
+    try {
+      existingCa = JSON.parse(existingRow.correct_answer_json || '{}');
+    } catch {
+      existingCa = {};
+    }
+  }
+  const safeMedia = Array.isArray(d.images)
+    ? d.images.filter((m) => m.url.startsWith('/api/question-images/'))
+    : d.imageUrl && d.imageUrl.startsWith('/api/question-images/')
+    ? [{ url: d.imageUrl, description: '', placement: 'after' as const, confidence: 100 }]
+    : [];
+  const primaryImageUrl = safeMedia[0]?.url || d.imageUrl || '';
+  const chapterChangedManually =
+    !existingRow || existingRow.grade !== d.grade || existingRow.chapter !== d.chapter;
+  const mergedCorrectAnswer: Record<string, unknown> = {
+    ...existingCa,
+    ...d.correctAnswer,
+    media: safeMedia,
+    chapterMeta: chapterChangedManually
+      ? {
+          grade: d.grade,
+          chapter: d.chapter,
+          topic: d.topic,
+          confidence: 100,
+          source: 'teacher_manual',
+          needsReview: false,
+          reason: 'اصلاح/تأیید دستی فصل توسط معلم',
+          secondaryChapters: [],
+        }
+      : d.chapterMeta || existingCa.chapterMeta || {
+          grade: d.grade,
+          chapter: d.chapter,
+          topic: d.topic,
+          confidence: 100,
+          source: 'teacher_manual',
+          needsReview: false,
+          reason: 'ویرایش توسط معلم',
+          secondaryChapters: [],
+        },
+  };
+
   db.transaction(() => {
     db.prepare(
       `UPDATE questions
@@ -744,9 +887,9 @@ router.put('/questions/:id', (req, res) => {
       d.type,
       d.difficulty,
       d.promptHtml,
-      d.imageUrl,
+      primaryImageUrl,
       d.diagramJson,
-      JSON.stringify(d.correctAnswer),
+      JSON.stringify(mergedCorrectAnswer),
       d.gradingRubric,
       d.solutionExplanation,
       d.defaultPoints,
@@ -1238,12 +1381,30 @@ router.post('/exams/:id/generate-versions', (req, res) => {
           options = deterministicShuffle(options, examId * 31 + v * 13 + Number(row.questionId));
         }
 
+        const rawMedia = Array.isArray(correctMeta.media)
+          ? (correctMeta.media as Array<Record<string, unknown>>)
+          : [];
+        const variantImages = rawMedia
+          .filter((m) => typeof m?.url === 'string' && String(m.url).startsWith('/api/question-images/'))
+          .map((m) => ({
+            url: String(m.url),
+            description: String(m.description || ''),
+            placement: (m.placement === 'before' || m.placement === 'inline' ? m.placement : 'after') as
+              | 'before'
+              | 'after'
+              | 'inline',
+          }));
+        const primaryImg = String(row.imageUrl || '');
+        if (primaryImg && !variantImages.some((img) => img.url === primaryImg)) {
+          variantImages.unshift({ url: primaryImg, description: '', placement: 'after' });
+        }
         const item: VariantQuestionPayload = {
           examQuestionId: Number(row.examQuestionId),
           questionId: Number(row.questionId),
           type: String(row.type),
           promptHtml,
-          imageUrl: String(row.imageUrl || ''),
+          imageUrl: primaryImg || variantImages[0]?.url || '',
+          images: variantImages,
           diagramJson: String(row.diagramJson || ''),
           points: Number(row.points),
           parametricVars,
@@ -1307,12 +1468,30 @@ router.post('/exams/:id/publish', (req, res) => {
 
     const payload: VariantQuestionPayload[] = eqRows.map((row) => {
       const correctMeta = JSON.parse(String(row.correctAnswerJson || '{}'));
+      const rawMedia2 = Array.isArray(correctMeta.media)
+        ? (correctMeta.media as Array<Record<string, unknown>>)
+        : [];
+      const variantImages2 = rawMedia2
+        .filter((m) => typeof m?.url === 'string' && String(m.url).startsWith('/api/question-images/'))
+        .map((m) => ({
+          url: String(m.url),
+          description: String(m.description || ''),
+          placement: (m.placement === 'before' || m.placement === 'inline' ? m.placement : 'after') as
+            | 'before'
+            | 'after'
+            | 'inline',
+        }));
+      const primaryImg2 = String(row.imageUrl || '');
+      if (primaryImg2 && !variantImages2.some((img) => img.url === primaryImg2)) {
+        variantImages2.unshift({ url: primaryImg2, description: '', placement: 'after' });
+      }
       const item: VariantQuestionPayload = {
         examQuestionId: Number(row.examQuestionId),
         questionId: Number(row.questionId),
         type: String(row.type),
         promptHtml: String(row.promptHtml),
-        imageUrl: String(row.imageUrl || ''),
+        imageUrl: primaryImg2 || variantImages2[0]?.url || '',
+        images: variantImages2,
         diagramJson: String(row.diagramJson || ''),
         points: Number(row.points),
       };
@@ -2255,31 +2434,331 @@ router.get('/backups', (_req, res) => {
   res.json({ backups: rows });
 });
 
-router.post('/backups/export', (req, res) => {
-  const { zipBuffer, checksum, fileCount, name } = createBackupZipArchive();
+router.get('/backups/auto', (_req, res) => {
+  res.json(getAutoBackupStatus());
+});
 
-  db.prepare(
-    `INSERT INTO backups (created_by_profile_id, backup_name, size_bytes, checksum, notes)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(
-    req.user!.profileId,
-    name,
-    zipBuffer.length,
-    checksum,
-    String(req.body?.notes || `پشتیبان کامل سامانه (${fileCount} فایل تصویری)`)
-  );
+router.post('/backups/auto/run', async (_req, res) => {
+  if (isAutoBackupRunning()) {
+    res.status(409).json({ error: 'یک عملیات بکاپ خودکار هم‌اکنون در حال اجرا است.' });
+    return;
+  }
+  try {
+    const backup = await runAutomatedBackup({ source: 'manual_trigger' });
+    res.status(201).json({ backup });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'خطا در تهیه و اعتبارسنجی بکاپ خودکار.',
+    });
+  }
+});
 
-  logAudit({
-    actorProfileId: req.user!.profileId,
-    actorRole: 'teacher',
-    eventType: 'backup_create',
-    details: { name, checksum, fileCount },
-    ipAddress: req.ip,
-  });
+router.post('/backups/auto/:id/verify', async (req, res) => {
+  const backupId = String(req.params.id || '');
+  const resolved = resolveAutoBackupZipPath(backupId);
+  if (!resolved) {
+    res.status(404).json({ error: 'بکاپ خودکار موردنظر یافت نشد.' });
+    return;
+  }
+  try {
+    const backup = await reverifyAutoBackup(backupId);
+    res.json({ backup });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'خطا در تست بازیابی آزمایشی بکاپ خودکار.',
+    });
+  }
+});
+
+router.get('/backups/auto/:id/download', (req, res) => {
+  const backupId = String(req.params.id || '');
+  const resolved = resolveAutoBackupZipPath(backupId);
+  if (!resolved) {
+    res.status(404).json({ error: 'فایل بکاپ خودکار موردنظر یافت نشد.' });
+    return;
+  }
+
+  const lstat = fs.lstatSync(resolved.zipPath);
+  if (!lstat.isFile() || lstat.isSymbolicLink()) {
+    res.status(403).json({ error: 'دسترسی به این مسیر مجاز نیست.' });
+    return;
+  }
 
   res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
-  res.send(zipBuffer);
+  res.setHeader('Content-Length', String(lstat.size));
+  res.setHeader('Content-Disposition', `attachment; filename="${resolved.filename}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  const stream = fs.createReadStream(resolved.zipPath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'خطا در خواندن فایل بکاپ خودکار.' });
+    }
+  });
+  stream.pipe(res);
+});
+
+const SAFE_BACKUP_SEG_RE = /^[a-zA-Z0-9._-]+$/;
+
+function isSafeBackupSegment(seg: string): boolean {
+  return Boolean(
+    seg &&
+      SAFE_BACKUP_SEG_RE.test(seg) &&
+      seg !== '.' &&
+      seg !== '..' &&
+      !seg.includes('..')
+  );
+}
+
+router.get('/backups/saved', (_req, res) => {
+  const manualRoot = path.resolve(DATA_DIR, 'backups_manual');
+  if (!fs.existsSync(manualRoot)) {
+    res.json({ files: [] });
+    return;
+  }
+
+  const files: Array<{
+    folder: string;
+    filename: string;
+    sizeBytes: number;
+    checksum: string;
+    createdAt: string;
+  }> = [];
+
+  for (const dirEnt of fs.readdirSync(manualRoot, { withFileTypes: true })) {
+    if (!dirEnt.isDirectory() || dirEnt.isSymbolicLink()) continue;
+    const folder = dirEnt.name;
+    if (!isSafeBackupSegment(folder)) continue;
+    const folderPath = path.resolve(manualRoot, folder);
+    if (!folderPath.startsWith(manualRoot + path.sep)) continue;
+
+    // Optional SHA256SUMS.txt lookup map
+    const checksumMap = new Map<string, string>();
+    const sumsPath = path.join(folderPath, 'SHA256SUMS.txt');
+    if (fs.existsSync(sumsPath) && !fs.lstatSync(sumsPath).isSymbolicLink()) {
+      for (const line of fs.readFileSync(sumsPath, 'utf8').split(/\r?\n/)) {
+        const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+        if (m) checksumMap.set(m[2].trim(), m[1].toLowerCase());
+      }
+    }
+
+    for (const fileEnt of fs.readdirSync(folderPath, { withFileTypes: true })) {
+      if (!fileEnt.isFile() || fileEnt.isSymbolicLink()) continue;
+      const filename = fileEnt.name;
+      if (!filename.toLowerCase().endsWith('.zip') || !isSafeBackupSegment(filename)) continue;
+      const fullPath = path.resolve(folderPath, filename);
+      if (!fullPath.startsWith(folderPath + path.sep)) continue;
+      const stat = fs.statSync(fullPath);
+      files.push({
+        folder,
+        filename,
+        sizeBytes: stat.size,
+        checksum: checksumMap.get(filename) || '',
+        createdAt: stat.mtime.toISOString(),
+      });
+    }
+  }
+
+  files.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  res.json({ files });
+});
+
+router.get('/backups/saved/:folder/:filename/download', (req, res) => {
+  const folder = String(req.params.folder || '');
+  const filename = String(req.params.filename || '');
+  if (!isSafeBackupSegment(folder) || !isSafeBackupSegment(filename) || !filename.toLowerCase().endsWith('.zip')) {
+    res.status(400).json({ error: 'نام فایل یا پوشه پشتیبان نامعتبر است.' });
+    return;
+  }
+
+  const manualRoot = path.resolve(DATA_DIR, 'backups_manual');
+  const filePath = path.resolve(manualRoot, folder, filename);
+  if (!filePath.startsWith(manualRoot + path.sep) || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'فایل پشتیبان موردنظر یافت نشد.' });
+    return;
+  }
+
+  const lstat = fs.lstatSync(filePath);
+  if (!lstat.isFile() || lstat.isSymbolicLink()) {
+    res.status(403).json({ error: 'دسترسی به این مسیر مجاز نیست.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Length', String(lstat.size));
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'خطا در خواندن فایل پشتیبان.' });
+    }
+  });
+  stream.pipe(res);
+});
+
+// Strictly READ-ONLY / DRY-RUN preview endpoint (no apply/write endpoint exists until teacher approval)
+router.post('/backups/merge-roster/preview', (req, res) => {
+  rosterMergePreviewUpload.single('file')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'حجم فایل پشتیبان بیشتر از سقف مجاز ۲۰۰ مگابایت است.' });
+        return;
+      }
+      res.status(400).json({
+        error: uploadErr instanceof Error ? uploadErr.message : 'خطا در دریافت فایل پشتیبان ZIP.',
+      });
+      return;
+    }
+
+    if (!req.file) {
+      res.status(400).json({ error: 'فایل پشتیبان ZIP انتخاب نشده است.' });
+      return;
+    }
+
+    try {
+      const report = await previewRosterMergeFromBackup({
+        archiveFilePath: req.file.path,
+        originalName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        deleteArchiveOnFinish: true,
+      });
+      res.json({ report });
+    } catch (err) {
+      if (fs.existsSync(req.file.path)) {
+        try {
+          fs.rmSync(req.file.path, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      const status = err instanceof RosterMergeValidationError ? 400 : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'خطا در بررسی فایل پشتیبان.',
+      });
+    }
+  });
+});
+
+// Locked atomic merge endpoint: ONLY accepts the approved SHA-256 ZIP with explicit confirmation
+router.post('/backups/merge-roster/apply', (req, res) => {
+  rosterMergePreviewUpload.single('file')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'حجم فایل پشتیبان بیشتر از سقف مجاز ۲۰۰ مگابایت است.' });
+        return;
+      }
+      res.status(400).json({
+        error: uploadErr instanceof Error ? uploadErr.message : 'خطا در دریافت فایل پشتیبان ZIP.',
+      });
+      return;
+    }
+
+    if (!req.file) {
+      res.status(400).json({ error: 'فایل پشتیبان ZIP انتخاب نشده است.' });
+      return;
+    }
+
+    const cleanupFile = () => {
+      if (req.file && fs.existsSync(req.file.path)) {
+        try {
+          fs.rmSync(req.file.path, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const confirmed = String(req.body?.confirmApprovedMerge || '') === 'true';
+    const providedSha = String(req.body?.expectedArchiveSha256 || '').trim().toLowerCase();
+    if (!confirmed || providedSha !== APPROVED_MERGE_SPEC.expectedArchiveSha256) {
+      cleanupFile();
+      res.status(400).json({
+        error: 'تأیید صریح معلم یا هش SHA-256 موردانتظار ارائه نشده است؛ عملیات متوقف شد.',
+      });
+      return;
+    }
+
+    try {
+      const result = await applyApprovedRosterMerge({
+        archiveFilePath: req.file.path,
+        originalName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        actorProfileId: req.user!.profileId,
+        actorUsername: req.user!.username,
+        ipAddress: req.ip,
+        expectedArchiveSha256: APPROVED_MERGE_SPEC.expectedArchiveSha256,
+        expectedManifestVersion: APPROVED_MERGE_SPEC.expectedManifestVersion,
+        expectedClassesCount: APPROVED_MERGE_SPEC.expectedClassesCount,
+        expectedStudentProfilesCount: APPROVED_MERGE_SPEC.expectedStudentProfilesCount,
+        expectedStudentsCount: APPROVED_MERGE_SPEC.expectedStudentsCount,
+        deleteArchiveOnFinish: true,
+      });
+      res.json({ result });
+    } catch (err) {
+      cleanupFile();
+      const status = err instanceof RosterMergeValidationError ? 400 : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'خطا در اجرای ادغام ایمن.',
+      });
+    }
+  });
+});
+
+router.post('/backups/export', async (req, res) => {
+  let zipFilePath = '';
+  try {
+    const result = await createBackupZipToFile();
+    zipFilePath = result.zipFilePath;
+
+    db.prepare(
+      `INSERT INTO backups (created_by_profile_id, backup_name, size_bytes, checksum, notes)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(
+      req.user!.profileId,
+      result.name,
+      result.sizeBytes,
+      result.checksum,
+      String(req.body?.notes || `پشتیبان کامل سامانه (${result.fileCount} فایل تصویری)`)
+    );
+
+    logAudit({
+      actorProfileId: req.user!.profileId,
+      actorRole: 'teacher',
+      eventType: 'backup_create',
+      details: { name: result.name, checksum: result.checksum, fileCount: result.fileCount, sizeBytes: result.sizeBytes },
+      ipAddress: req.ip,
+    });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', String(result.sizeBytes));
+    res.setHeader('Content-Disposition', `attachment; filename="${result.name}"`);
+
+    const stream = fs.createReadStream(zipFilePath);
+    const cleanup = () => {
+      if (zipFilePath && fs.existsSync(zipFilePath)) {
+        try {
+          fs.rmSync(zipFilePath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+    res.on('close', cleanup);
+    stream.on('error', (streamErr) => {
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({ error: streamErr.message || 'خطا در ارسال فایل پشتیبان.' });
+      }
+    });
+    stream.pipe(res);
+  } catch (err) {
+    if (zipFilePath && fs.existsSync(zipFilePath)) {
+      fs.rmSync(zipFilePath, { force: true });
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'خطا در تهیه فایل پشتیبان.',
+    });
+  }
 });
 
 router.post('/backups/restore', (req, res) => {

@@ -383,7 +383,37 @@ export function initializeDatabase(targetDb: Database.Database = db): void {
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (created_by_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
     );
+    CREATE TABLE IF NOT EXISTS exam_blueprint_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      blueprint_id INTEGER NOT NULL,
+      version_number INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL DEFAULT '',
+      summary TEXT DEFAULT '',
+      snapshot_json TEXT NOT NULL DEFAULT '{}',
+      actor_profile_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (blueprint_id) REFERENCES exam_blueprints(id) ON DELETE CASCADE,
+      FOREIGN KEY (actor_profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+    );
   `);
+
+  // Non-destructive additive columns on exam_blueprints table
+  const blueprintCols = new Set(
+    (targetDb.pragma('table_info(exam_blueprints)') as Array<{ name: string }>).map((c) => c.name)
+  );
+  const additiveBlueprintCols: Array<[string, string]> = [
+    ['status', `TEXT NOT NULL DEFAULT 'draft'`],
+    ['class_id', `INTEGER`],
+    ['version_number', `INTEGER NOT NULL DEFAULT 1`],
+    ['parent_blueprint_id', `INTEGER`],
+    ['last_prompt_text', `TEXT DEFAULT ''`],
+    ['linked_exam_id', `INTEGER`],
+  ];
+  for (const [colName, colDef] of additiveBlueprintCols) {
+    if (!blueprintCols.has(colName)) {
+      targetDb.exec(`ALTER TABLE exam_blueprints ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
 
   // Non-destructive additive columns on questions table
   const questionCols = new Set(
@@ -418,6 +448,8 @@ export function initializeDatabase(targetDb: Database.Database = db): void {
     CREATE INDEX IF NOT EXISTS idx_pdf_job_pages_job ON pdf_import_job_pages(job_id, status);
     CREATE INDEX IF NOT EXISTS idx_question_revisions_q ON question_revisions(question_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_exam_blueprints_grade ON exam_blueprints(grade, exam_kind);
+    CREATE INDEX IF NOT EXISTS idx_exam_blueprints_status ON exam_blueprints(status, grade, class_id);
+    CREATE INDEX IF NOT EXISTS idx_exam_blueprint_revs ON exam_blueprint_revisions(blueprint_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_curriculum_grade ON curriculum_chapters(grade, lesson, chapter_order);
   `);
 

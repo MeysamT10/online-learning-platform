@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { authenticateRequest } from './server/auth.ts';
+import { startAutoBackupScheduler, stopAutoBackupScheduler } from './server/autoBackup.ts';
 import { checkpointAndCloseDatabase, db, initializeDatabase, UPLOAD_DIR } from './server/db.ts';
 import authRoutes from './server/routes/auth.ts';
 import examBuilderRoutes from './server/routes/examBuilder.ts';
@@ -149,8 +150,18 @@ app.get('/api/question-images/:filename', authenticateRequest, (req, res) => {
     for (const s of candidateSessions) {
       if (s.variant_payload_json) {
         try {
-          const payload = JSON.parse(s.variant_payload_json) as Array<{ imageUrl?: string }>;
-          if (Array.isArray(payload) && payload.some((item) => item?.imageUrl === targetUrl)) {
+          const payload = JSON.parse(s.variant_payload_json) as Array<{
+            imageUrl?: string;
+            images?: Array<{ url?: string }>;
+          }>;
+          if (
+            Array.isArray(payload) &&
+            payload.some(
+              (item) =>
+                item?.imageUrl === targetUrl ||
+                (Array.isArray(item?.images) && item.images.some((m) => m?.url === targetUrl))
+            )
+          ) {
             authorized = true;
             break;
           }
@@ -162,10 +173,11 @@ app.get('/api/question-images/:filename', authenticateRequest, (req, res) => {
         .prepare(
           `SELECT 1 FROM exam_questions eq
            JOIN questions q ON q.id = eq.question_id
-           WHERE eq.exam_id = ? AND q.image_url = ?
+           WHERE eq.exam_id = ?
+             AND (q.image_url = ? OR q.correct_answer_json LIKE ?)
            LIMIT 1`
         )
-        .get(s.exam_id, targetUrl);
+        .get(s.exam_id, targetUrl, `%${targetUrl}%`);
       if (eqMatch) {
         authorized = true;
         break;
@@ -222,12 +234,14 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Azmoonyar Math Exam Server listening on http://0.0.0.0:${PORT}`);
+    startAutoBackupScheduler();
   });
 
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopAutoBackupScheduler();
     httpServer.close(() => {
       checkpointAndCloseDatabase();
       process.exit(0);

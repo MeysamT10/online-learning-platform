@@ -1,7 +1,7 @@
 import React from 'react';
 import { GeometryDiagram } from './GeometryDiagram';
 import { MathRenderer } from './MathRenderer';
-import { ProtectedImage } from './ProtectedImage';
+import { QuestionFigureItem, QuestionFigures } from './QuestionFigures';
 import { QUESTION_TYPE_LABELS, toPersianDigits } from '../utils/persian';
 
 export interface PrintableExamItem {
@@ -13,10 +13,12 @@ export interface PrintableExamItem {
   chapter: string;
   promptHtml: string;
   imageUrl?: string;
+  images?: QuestionFigureItem[];
   diagramJson?: string;
   options?: Array<{ label: string; isCorrect?: boolean }>;
   solutionExplanation?: string;
   correctAnswerText?: string;
+  gradingRubric?: string;
 }
 
 interface ExamPrintSheetProps {
@@ -105,27 +107,32 @@ export const ExamPrintSheet: React.FC<ExamPrintSheetProps> = ({
         {items.map((item) => (
           <div
             key={`${item.questionId}-${item.order}`}
-            className="print-break-inside-avoid border-b border-dashed border-slate-400 pb-3"
+            className="print-break-inside-avoid break-inside-avoid border-b border-dashed border-slate-400 pb-3"
+            style={{ breakInside: 'avoid', pageBreakInside: 'avoid' }}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex-1 leading-7">
                 <span className="font-extrabold ml-1.5">{toPersianDigits(item.order)})</span>
+                <QuestionFigures
+                  images={item.images}
+                  fallbackImageUrl={item.imageUrl}
+                  placement="before"
+                  printMode
+                  maxHeightClass="max-h-48"
+                />
                 <MathRenderer content={item.promptHtml} />
+                <QuestionFigures
+                  images={item.images}
+                  fallbackImageUrl={item.imageUrl}
+                  placement="after"
+                  printMode
+                  maxHeightClass="max-h-48"
+                />
               </div>
               <div className="shrink-0 border border-black rounded px-2 py-0.5 text-[11px] font-bold tabular-nums text-center min-w-[68px]">
                 {toPersianDigits(item.points)} نمره
               </div>
             </div>
-
-            {item.imageUrl && (
-              <div className="my-2 text-center">
-                <ProtectedImage
-                  src={item.imageUrl}
-                  alt={`تصویر سؤال ${item.order}`}
-                  className="mx-auto max-h-48 border border-slate-300"
-                />
-              </div>
-            )}
 
             {item.diagramJson && (
               <div className="my-2 text-center">
@@ -165,7 +172,7 @@ export const ExamPrintSheet: React.FC<ExamPrintSheetProps> = ({
                 </div>
               )}
 
-            {showAnswerKey && (item.solutionExplanation || item.correctAnswerText) && (
+            {showAnswerKey && (item.solutionExplanation || item.correctAnswerText || item.gradingRubric) && (
               <div className="mt-2 rounded border border-black bg-slate-50 p-2 text-[0.9em] leading-6">
                 <div className="font-bold text-xs mb-0.5">
                   پاسخ کلیدی ({QUESTION_TYPE_LABELS[item.type] || item.type}):
@@ -174,7 +181,12 @@ export const ExamPrintSheet: React.FC<ExamPrintSheetProps> = ({
                   <div><MathRenderer content={item.correctAnswerText} /></div>
                 )}
                 {item.solutionExplanation && (
-                  <div className="mt-1"><MathRenderer content={item.solutionExplanation} /></div>
+                  <div className="mt-1"><span className="font-semibold">راهنمای حل:</span> <MathRenderer content={item.solutionExplanation} /></div>
+                )}
+                {item.gradingRubric && (
+                  <div className="mt-1 pt-1 border-t border-dashed border-slate-400">
+                    <span className="font-semibold">معیار بارم‌بندی:</span> <MathRenderer content={item.gradingRubric} />
+                  </div>
                 )}
               </div>
             )}

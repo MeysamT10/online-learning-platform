@@ -2,6 +2,36 @@
 @custom-variant dark (&:where(.dark, .dark *));
 @import "katex/dist/katex.min.css";
 
+:root {
+  color-scheme: light;
+  --surface-page: #f8fafc;
+  --surface-card: #ffffff;
+  --surface-muted: #f1f5f9;
+  --surface-elevated: #ffffff;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border-default: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --math-chip-bg: rgba(241, 245, 249, 0.9);
+  --math-chip-border: rgba(203, 213, 225, 0.65);
+}
+
+html.dark {
+  color-scheme: dark;
+  --surface-page: #020617;
+  --surface-card: #0f172a;
+  --surface-muted: #1e293b;
+  --surface-elevated: #172033;
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --border-default: #334155;
+  --border-strong: #475569;
+  --math-chip-bg: rgba(30, 41, 59, 0.92);
+  --math-chip-border: rgba(71, 85, 105, 0.75);
+}
+
 @layer base {
   html {
     font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
@@ -10,14 +40,14 @@
 
   body {
     font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--surface-page);
+    color: var(--text-primary);
     -webkit-tap-highlight-color: transparent;
   }
 
   .dark body {
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: var(--surface-page);
+    color: var(--text-primary);
   }
 
   .font-mono,
@@ -49,6 +79,16 @@
   unicode-bidi: isolate;
   vertical-align: middle;
   margin: 0 2px;
+  background-color: var(--math-chip-bg);
+  border: 1px solid var(--math-chip-border);
+  color: var(--text-primary);
+}
+
+.exam-print-sheet .math-inline-wrapper,
+.exam-print-sheet .katex {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #000000 !important;
 }
 
 /* Print / A4 PDF export styles — ALWAYS crisp white paper & black ink regardless of active theme */
@@ -68,8 +108,12 @@
   }
 
   .katex,
-  .dark .katex {
+  .dark .katex,
+  .math-inline-wrapper,
+  .dark .math-inline-wrapper {
     color: #000000 !important;
+    background: transparent !important;
+    border-color: transparent !important;
   }
 
   .no-print {
@@ -97,13 +141,20 @@
   }
 }
 
-/* Semantic dark-mode compatibility for utility surfaces across existing pages/modals */
+/* Comprehensive dark-mode contrast mapping for Tailwind utility classes across pages, modals & editors */
 @layer utilities {
   .dark .geometry-canvas {
-    background-color: #f8fafc !important;
-    border-color: #475569 !important;
+    background-color: #ffffff !important;
+    border-color: #64748b !important;
+    color: #0f172a !important;
   }
-  .dark .bg-white:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
+
+  /* Neutral surfaces */
+  .dark .bg-white:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas),
+  .dark .bg-white\/95:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-white\/90:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-white\/80:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-white\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
     background-color: #0f172a;
   }
   .dark .bg-slate-50:not(.exam-print-sheet):not(.exam-print-sheet *) {
@@ -113,10 +164,23 @@
   .dark .bg-slate-50\/60:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .bg-slate-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .bg-slate-50\/80:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(15, 23, 42, 0.72);
+    background-color: rgba(15, 23, 42, 0.78);
   }
-  .dark .bg-slate-100:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .bg-slate-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-slate-100\/80:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-slate-100\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
     background-color: #1e293b;
+  }
+  .dark .bg-slate-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: #334155;
+  }
+  .dark .bg-slate-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: #475569;
+  }
+
+  /* Neutral borders & dividers */
+  .dark .border-slate-100:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    border-color: #1e293b;
   }
   .dark .border-slate-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
     border-color: #334155;
@@ -124,28 +188,33 @@
   .dark .border-slate-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
     border-color: #475569;
   }
-  .dark .border-slate-100:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: #1e293b;
-  }
   .dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
   .dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
     border-color: #1e293b;
   }
-  .dark .text-slate-900:not(.exam-print-sheet):not(.exam-print-sheet *) {
+
+  /* Neutral text */
+  .dark .text-slate-900:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas),
+  .dark .text-slate-950:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
     color: #f8fafc;
   }
-  .dark .text-slate-800:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-slate-800:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
     color: #e2e8f0;
   }
-  .dark .text-slate-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-slate-700:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
     color: #cbd5e1;
   }
-  .dark .text-slate-600:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-slate-600:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
+    color: #a3b3c6;
+  }
+  .dark .text-slate-500:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
     color: #94a3b8;
   }
-  .dark .text-slate-500:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-slate-400:not(.exam-print-sheet):not(.exam-print-sheet *):not(.geometry-canvas) {
     color: #94a3b8;
   }
+
+  /* Neutral hovers */
   .dark .hover\:bg-slate-50:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
     background-color: #1e293b;
   }
@@ -155,64 +224,124 @@
   .dark .hover\:bg-slate-200:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
     background-color: #475569;
   }
+  .dark .hover\:text-slate-900:hover:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:text-slate-800:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    color: #f8fafc;
+  }
+
+  /* Blue surfaces, borders, text, hovers */
   .dark .bg-blue-50:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .bg-blue-50\/50:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .bg-blue-50\/60:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(30, 58, 138, 0.35);
+  .dark .bg-blue-50\/60:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-blue-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(30, 58, 138, 0.42);
   }
+  .dark .bg-blue-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-blue-100:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(30, 64, 175, 0.58);
+  }
+  .dark .border-blue-100:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .border-blue-200:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .border-blue-100:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: rgba(59, 130, 246, 0.45);
+  .dark .border-blue-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    border-color: rgba(96, 165, 250, 0.45);
   }
+  .dark .text-blue-950:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-blue-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-blue-800:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .text-blue-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    color: #7dd3fc;
+  .dark .text-blue-700:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-blue-600:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    color: #93c5fd;
   }
-  .dark .bg-emerald-50:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(6, 78, 59, 0.35);
+
+  /* Emerald surfaces, borders, text, hovers */
+  .dark .bg-emerald-50:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-emerald-50\/50:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-emerald-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(6, 78, 59, 0.44);
   }
-  .dark .border-emerald-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: rgba(16, 185, 129, 0.4);
+  .dark .bg-emerald-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-emerald-100:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(6, 95, 70, 0.62);
   }
+  .dark .border-emerald-200:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .border-emerald-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    border-color: rgba(52, 211, 153, 0.48);
+  }
+  .dark .text-emerald-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-emerald-800:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .text-emerald-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-emerald-700:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-emerald-600:not(.exam-print-sheet):not(.exam-print-sheet *) {
     color: #6ee7b7;
   }
-  .dark .bg-amber-50:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(120, 53, 15, 0.35);
+
+  /* Amber surfaces, borders, text, hovers */
+  .dark .bg-amber-50:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-amber-50\/60:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-amber-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(120, 53, 15, 0.44);
   }
-  .dark .border-amber-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: rgba(245, 158, 11, 0.4);
+  .dark .bg-amber-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-amber-100:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(146, 64, 14, 0.6);
+  }
+  .dark .border-amber-200:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .border-amber-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    border-color: rgba(251, 191, 36, 0.48);
   }
   .dark .text-amber-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-amber-800:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .text-amber-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
+  .dark .text-amber-700:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-amber-600:not(.exam-print-sheet):not(.exam-print-sheet *) {
     color: #fcd34d;
   }
+
+  /* Rose & Red surfaces, borders, text, hovers */
   .dark .bg-rose-50:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-rose-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .bg-red-50:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(127, 29, 29, 0.35);
+    background-color: rgba(127, 29, 29, 0.44);
+  }
+  .dark .bg-rose-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-red-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-rose-50:hover:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-rose-100:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(153, 27, 27, 0.58);
   }
   .dark .border-rose-200:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .border-rose-300:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .border-red-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: rgba(244, 63, 94, 0.4);
+    border-color: rgba(251, 113, 133, 0.48);
   }
+  .dark .text-rose-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-rose-800:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-rose-700:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-rose-600:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-red-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-red-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
     color: #fda4af;
   }
-  .dark .bg-indigo-50:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    background-color: rgba(49, 46, 129, 0.35);
+
+  /* Indigo surfaces, borders, text, hovers */
+  .dark .bg-indigo-50:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .bg-indigo-50\/70:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(49, 46, 129, 0.46);
   }
-  .dark .border-indigo-200:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    border-color: rgba(99, 102, 241, 0.4);
+  .dark .bg-indigo-100:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .hover\:bg-indigo-100:hover:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    background-color: rgba(55, 48, 163, 0.62);
   }
+  .dark .border-indigo-200:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .border-indigo-300:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    border-color: rgba(129, 140, 248, 0.48);
+  }
+  .dark .text-indigo-900:not(.exam-print-sheet):not(.exam-print-sheet *),
   .dark .text-indigo-800:not(.exam-print-sheet):not(.exam-print-sheet *),
-  .dark .text-indigo-700:not(.exam-print-sheet):not(.exam-print-sheet *) {
-    color: #a5b4fc;
+  .dark .text-indigo-700:not(.exam-print-sheet):not(.exam-print-sheet *),
+  .dark .text-indigo-600:not(.exam-print-sheet):not(.exam-print-sheet *) {
+    color: #c7d2fe;
   }
+
+  /* Inputs, selects, option menus, file buttons */
   .dark input:not([type='checkbox']):not([type='radio']):not([type='range']),
   .dark select,
   .dark textarea {
@@ -220,15 +349,30 @@
     color: #f1f5f9;
     border-color: #475569;
   }
+  .dark select option,
+  .dark select optgroup {
+    background-color: #0f172a;
+    color: #f1f5f9;
+  }
   .dark input::placeholder,
   .dark textarea::placeholder {
-    color: #64748b;
+    color: #94a3b8;
   }
+  .dark input::file-selector-button {
+    background-color: #1d4ed8;
+    color: #ffffff;
+  }
+  .dark code:not(.exam-print-sheet *) {
+    background-color: #1e293b;
+    color: #e2e8f0;
+  }
+
   .dark .shadow-xs,
   .dark .shadow-sm,
   .dark .shadow-md,
   .dark .shadow-lg,
-  .dark .shadow-xl {
-    --tw-shadow-color: rgba(0, 0, 0, 0.45);
+  .dark .shadow-xl,
+  .dark .shadow-2xl {
+    --tw-shadow-color: rgba(0, 0, 0, 0.52);
   }
 }

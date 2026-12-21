@@ -58,6 +58,15 @@ function sanitizeQuestionForStudent(vq: VariantQuestionPayload, revealAnswers: b
     type: vq.type,
     promptHtml: vq.promptHtml,
     imageUrl: vq.imageUrl,
+    images: Array.isArray(vq.images)
+      ? vq.images.map((m) => ({
+          url: m.url,
+          description: m.description || '',
+          placement: m.placement || 'after',
+        }))
+      : vq.imageUrl
+      ? [{ url: vq.imageUrl, description: '', placement: 'after' }]
+      : [],
     diagramJson: vq.diagramJson,
     points: vq.points,
   };
@@ -373,12 +382,30 @@ router.post('/exams/:examId/start', (req, res) => {
 
         const payload: VariantQuestionPayload[] = eqRows.map((row) => {
           const correctMeta = JSON.parse(String(row.correctAnswerJson || '{}'));
+          const primaryUrl = String(row.imageUrl || '');
+          const rawMedia = Array.isArray(correctMeta.media)
+            ? (correctMeta.media as Array<Record<string, unknown>>)
+            : [];
+          const images = rawMedia
+            .filter((m) => typeof m?.url === 'string' && String(m.url).startsWith('/api/question-images/'))
+            .map((m) => ({
+              url: String(m.url),
+              description: String(m.description || ''),
+              placement: (m.placement === 'before' || m.placement === 'inline' ? m.placement : 'after') as
+                | 'before'
+                | 'after'
+                | 'inline',
+            }));
+          if (primaryUrl && !images.some((img) => img.url === primaryUrl)) {
+            images.unshift({ url: primaryUrl, description: '', placement: 'after' });
+          }
           const item: VariantQuestionPayload = {
             examQuestionId: Number(row.examQuestionId),
             questionId: Number(row.questionId),
             type: String(row.type),
             promptHtml: String(row.promptHtml),
-            imageUrl: String(row.imageUrl || ''),
+            imageUrl: primaryUrl || images[0]?.url || '',
+            images,
             diagramJson: String(row.diagramJson || ''),
             points: Number(row.points),
           };

@@ -4,6 +4,11 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { extractQuestionsFromPdfPage } from './ai.ts';
+import {
+  buildCurriculumCatalogPrompt,
+  loadActiveCurriculumChapters,
+  resolvePerQuestionChapter,
+} from './chapterClassifier.ts';
 import { db, UPLOAD_DIR } from './db.ts';
 import { findDuplicateMatches } from './duplicateDetection.ts';
 
@@ -11,9 +16,11 @@ const execFileAsync = promisify(execFile);
 
 export const PDFS_DIR = path.join(UPLOAD_DIR, 'pdfs');
 export const SOURCE_PAGES_DIR = path.join(UPLOAD_DIR, 'source_pages');
+export const QUESTION_IMAGES_DIR = path.join(UPLOAD_DIR, 'questions');
 
 fs.mkdirSync(PDFS_DIR, { recursive: true });
 fs.mkdirSync(SOURCE_PAGES_DIR, { recursive: true });
+fs.mkdirSync(QUESTION_IMAGES_DIR, { recursive: true });
 
 const activeJobs = new Set<number>();
 
@@ -109,7 +116,7 @@ export async function renderPdfPageToPng(
   pdfAbsPath: string,
   pageNumber: number,
   outPngPath: string,
-  dpi = 150
+  dpi = 220
 ): Promise<string> {
   const safePdf = assertInsideUploadDir(pdfAbsPath, 'pdfs');
   const safeOut = assertInsideUploadDir(outPngPath, 'source_pages');
@@ -136,6 +143,149 @@ export async function renderPdfPageToPng(
     throw new Error(`تبدیل صفحه ${pageNumber} به تصویر با خطا مواجه شد.`);
   }
   return safeOut;
+}
+
+export interface CroppedFigureResult {
+  url: string;
+  fileName: string;
+  description: string;
+  placement: 'before' | 'after' | 'inline';
+  confidence: number;
+  bbox: { x: number; y: number; w: number; h: number };
+  width: number;
+  height: number;
+  suspiciousBlank: boolean;
+}
+
+async function getPngDimensions(pngAbsPath: string): Promise<{ width: number; height: number }> {
+  const { stdout } = await execFileAsync(
+    'convert',
+    [pngAbsPath, '-format', '%w %h', 'info:'],
+    { timeout: 15000 }
+  );
+  const [wStr, hStr] = stdout.trim().split(/\s+/);
+  const width = Number(wStr);
+  const height = Number(hStr);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 10 || height < 10) {
+    throw new Error('ابعاد تصویر صفحه قابل خواندن نیست.');
+  }
+  return { width, height };
+}
+
+export async function cropFigureFromPagePng(params: {
+  sourcePngAbsPath: string;
+  bbox: { x: number; y: number; w: number; h: number }; // normalized 0..1000
+  sourceDocumentId: number;
+  pageNumber: number;
+  questionIndex: number;
+  figureIndex: number;
+  description: string;
+  placement: 'before' | 'after' | 'inline';
+  confidence: number;
+  padRatio?: number;
+}): Promise<CroppedFigureResult> {
+  const safeSrc = assertInsideUploadDir(params.sourcePngAbsPath, 'source_pages');
+  const { width: imgW, height: imgH } = await getPngDimensions(safeSrc);
+
+  const pad = params.padRatio ?? 0.018;
+  const x0Norm = Math.max(0, params.bbox.x / 1000 - pad);
+  const y0Norm = Math.max(0, params.bbox.y / 1000 - pad);
+  const x1Norm = Math.min(1, (params.bbox.x + params.bbox.w) / 1000 + pad);
+  const y1Norm = Math.min(1, (params.bbox.y + params.bbox.h) / 1000 + pad);
+
+  const cropX = Math.max(0, Math.floor(x0Norm * imgW));
+  const cropY = Math.max(0, Math.floor(y0Norm * imgH));
+  const cropW = Math.max(32, Math.min(imgW - cropX, Math.ceil((x1Norm - x0Norm) * imgW)));
+  const cropH = Math.max(32, Math.min(imgH - cropY, Math.ceil((y1Norm - y0Norm) * imgH)));
+
+  fs.mkdirSync(QUESTION_IMAGES_DIR, { recursive: true });
+  const fileName = `fig_d${params.sourceDocumentId}_p${params.pageNumber}_q${params.questionIndex}_${params.figureIndex}_${crypto.randomBytes(4).toString('hex')}.png`;
+  const outAbsPath = assertInsideUploadDir(path.join(QUESTION_IMAGES_DIR, fileName), 'questions');
+
+  // Crop cleanly, flatten onto crisp white background, preserve sharpness for math labels & print
+  await execFileAsync(
+    'convert',
+    [
+      safeSrc,
+      '-crop',
+      `${cropW}x${cropH}+${cropX}+${cropY}`,
+      '+repage',
+      '-background',
+      'white',
+      '-alpha',
+      'remove',
+      '-alpha',
+      'off',
+      '-strip',
+      outAbsPath,
+    ],
+    { timeout: 25000 }
+  );
+
+  if (!fs.existsSync(outAbsPath) || fs.statSync(outAbsPath).size === 0) {
+    throw new Error('برش تصویر شکل ناموفق بود.');
+  }
+
+  // Verify the crop is not an empty white rectangle
+  let suspiciousBlank = false;
+  try {
+    const { stdout } = await execFileAsync(
+      'convert',
+      [outAbsPath, '-colorspace', 'Gray', '-format', '%[fx:standard_deviation]', 'info:'],
+      { timeout: 10000 }
+    );
+    const stdDev = Number(stdout.trim());
+    if (Number.isFinite(stdDev) && stdDev < 0.012) {
+      suspiciousBlank = true;
+    }
+  } catch {
+    // Non-fatal check
+  }
+
+  return {
+    url: `/api/question-images/${fileName}`,
+    fileName,
+    description: params.description,
+    placement: params.placement,
+    confidence: params.confidence,
+    bbox: params.bbox,
+    width: cropW,
+    height: cropH,
+    suspiciousBlank,
+  };
+}
+
+export async function cropRegionFromSourcePage(params: {
+  sourceDocumentId: number;
+  pageNumber: number;
+  bbox: { x: number; y: number; w: number; h: number };
+  description?: string;
+  placement?: 'before' | 'after' | 'inline';
+}): Promise<CroppedFigureResult> {
+  const pngPath = assertInsideUploadDir(
+    path.join(SOURCE_PAGES_DIR, `doc_${params.sourceDocumentId}`, `page_${params.pageNumber}.png`),
+    'source_pages'
+  );
+  if (!fs.existsSync(pngPath)) {
+    const doc = db
+      .prepare(`SELECT stored_path FROM source_documents WHERE id = ?`)
+      .get(params.sourceDocumentId) as { stored_path: string } | undefined;
+    if (!doc) throw new Error('فایل منبع PDF یافت نشد.');
+    const pdfAbsPath = assertInsideUploadDir(path.resolve(UPLOAD_DIR, doc.stored_path), 'pdfs');
+    await renderPdfPageToPng(pdfAbsPath, params.pageNumber, pngPath, 220);
+  }
+  return cropFigureFromPagePng({
+    sourcePngAbsPath: pngPath,
+    bbox: params.bbox,
+    sourceDocumentId: params.sourceDocumentId,
+    pageNumber: params.pageNumber,
+    questionIndex: 0,
+    figureIndex: 0,
+    description: String(params.description || 'شکل برش‌داده‌شده از صفحه منبع').trim(),
+    placement: params.placement || 'after',
+    confidence: 100,
+    padRatio: 0.005,
+  });
 }
 
 function updateJobRollup(jobId: number): void {
@@ -265,6 +415,11 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
         ?.duplicate_count || 0
     );
 
+    const activeChapters = loadActiveCurriculumChapters(db);
+    const hasExplicitChapter = Boolean(String(job.chapter || '').trim());
+    const preferredGrade: 7 | 8 | 9 = job.grade;
+    const curriculumCatalogPrompt = buildCurriculumCatalogPrompt(activeChapters, preferredGrade);
+
     for (const page of pendingPages) {
       db.prepare(
         `UPDATE pdf_import_job_pages SET status = 'processing', attempt_count = attempt_count + 1, error_message = '', updated_at = datetime('now') WHERE id = ?`
@@ -276,7 +431,7 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
         const relPngPath = path.relative(UPLOAD_DIR, pngAbsPath);
 
         if (!fs.existsSync(pngAbsPath)) {
-          await renderPdfPageToPng(pdfAbsPath, page.page_number, pngAbsPath, 150);
+          await renderPdfPageToPng(pdfAbsPath, page.page_number, pngAbsPath, 220);
         }
 
         const digitalText = await extractPdfPageText(pdfAbsPath, page.page_number);
@@ -297,10 +452,112 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
           pageImageBuffer,
           digitalText,
           grade: job.grade,
+          autoGrade: !hasExplicitChapter,
           lesson: job.lesson || 'ریاضی',
-          chapter: job.chapter || 'فصل نامشخص',
+          chapter: hasExplicitChapter ? job.chapter : '',
           topic: job.topic || '',
+          curriculumCatalogPrompt,
         });
+
+        // Pre-crop all figures asynchronously BEFORE entering synchronous SQLite transaction
+        const croppedByQuestion: Array<{
+          primaryUrl: string;
+          media: Array<{
+            url: string;
+            description: string;
+            placement: 'before' | 'after' | 'inline';
+            confidence: number;
+            bbox: { x: number; y: number; w: number; h: number } | null;
+            width?: number;
+            height?: number;
+            suspiciousBlank?: boolean;
+          }>;
+          figureNeedsReview: boolean;
+          figureReasons: string[];
+        }> = [];
+
+        for (let qIdx = 0; qIdx < extraction.questions.length; qIdx++) {
+          const draft = extraction.questions[qIdx];
+          const mediaList: Array<{
+            url: string;
+            description: string;
+            placement: 'before' | 'after' | 'inline';
+            confidence: number;
+            bbox: { x: number; y: number; w: number; h: number } | null;
+            width?: number;
+            height?: number;
+            suspiciousBlank?: boolean;
+          }> = [];
+          const figReasons: string[] = [];
+          let figNeedsReview = false;
+
+          const figDefs =
+            draft.figures && draft.figures.length > 0
+              ? draft.figures
+              : draft.hasFigure
+              ? [
+                  {
+                    description: draft.figureDescription,
+                    placement: 'after' as const,
+                    confidence: draft.figureBbox ? 70 : 30,
+                    bbox: draft.figureBbox,
+                  },
+                ]
+              : [];
+
+          for (let fIdx = 0; fIdx < figDefs.length; fIdx++) {
+            const fig = figDefs[fIdx];
+            if (!fig.bbox) {
+              figNeedsReview = true;
+              figReasons.push(
+                `شکل «${fig.description || `تصویر ${fIdx + 1}`}» شناسایی شد اما ناحیه دقیق آن تشخیص داده نشد؛ لطفاً از تصویر صفحه منبع برش دستی بزنید.`
+              );
+              continue;
+            }
+            try {
+              const cropped = await cropFigureFromPagePng({
+                sourcePngAbsPath: pngAbsPath,
+                bbox: fig.bbox,
+                sourceDocumentId: job.source_document_id,
+                pageNumber: page.page_number,
+                questionIndex: qIdx + 1,
+                figureIndex: fIdx + 1,
+                description: fig.description || `شکل سؤال ${qIdx + 1}`,
+                placement: fig.placement || 'after',
+                confidence: fig.confidence,
+              });
+              mediaList.push({
+                url: cropped.url,
+                description: cropped.description,
+                placement: cropped.placement,
+                confidence: cropped.confidence,
+                bbox: cropped.bbox,
+                width: cropped.width,
+                height: cropped.height,
+                suspiciousBlank: cropped.suspiciousBlank,
+              });
+              if (cropped.suspiciousBlank) {
+                figNeedsReview = true;
+                figReasons.push('تصویر برش‌خورده تقریباً سفید/خالی است؛ لطفاً با صفحه منبع مقایسه و اصلاح کنید.');
+              } else if (fig.confidence < 65) {
+                figNeedsReview = true;
+                figReasons.push(`اطمینان تشخیص کادر شکل «${fig.description || `تصویر ${fIdx + 1}`}» متوسط/پایین است (${fig.confidence}٪).`);
+              }
+            } catch (cropErr) {
+              figNeedsReview = true;
+              const cm = cropErr instanceof Error ? cropErr.message : String(cropErr);
+              figReasons.push(`برش خودکار شکل با خطا مواجه شد (${cm.slice(0, 120)})؛ تصویر صفحه منبع حفظ شده است.`);
+            }
+          }
+
+          // Order preserved: primary image is the first valid cropped figure
+          croppedByQuestion.push({
+            primaryUrl: mediaList[0]?.url || '',
+            media: mediaList,
+            figureNeedsReview: figNeedsReview,
+            figureReasons: figReasons,
+          });
+        }
 
         let insertedCount = 0;
         const sourcePageImageUrl = `/api/teacher/bank/source-documents/${job.source_document_id}/pages/${page.page_number}/image`;
@@ -313,7 +570,7 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
                approval_status, source_type, source_document_id, source_page_number, source_page_image_url,
                needs_review, uncertain_reason, content_hash, normalized_text, math_signature,
                duplicate_of_id, duplicate_similarity, review_note
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, 'pending_review', 'pdf_extracted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'pending_review', 'pdf_extracted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`
           );
           const insertOption = db.prepare(
             `INSERT INTO question_options (question_id, option_order, label, is_correct) VALUES (?, ?, ?, ?)`
@@ -323,9 +580,34 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
              VALUES (?, ?, 'pdf_extracted', ?, ?)`
           );
 
-          for (const draft of extraction.questions) {
+          for (let qIdx = 0; qIdx < extraction.questions.length; qIdx++) {
+            const draft = extraction.questions[qIdx];
+            const cropInfo = croppedByQuestion[qIdx];
+
+            // Independent per-question chapter classification grounded in REAL DB chapters
+            const chapterResult = resolvePerQuestionChapter({
+              chapters: activeChapters,
+              promptText: draft.promptHtml,
+              optionsText: (draft.options || []).map((o) => o.label).join(' '),
+              figureDescription: [
+                draft.figureDescription,
+                ...cropInfo.media.map((m) => m.description),
+              ]
+                .filter(Boolean)
+                .join(' '),
+              preferredGrade,
+              fallbackChapter: hasExplicitChapter ? job.chapter : undefined,
+              aiDetectedGrade: draft.detectedGrade,
+              aiDetectedChapter: draft.chapter,
+              aiTopic: draft.topic,
+              aiConfidence: draft.chapterConfidence,
+              aiSecondaryChapters: draft.secondaryChapters,
+              aiChapterReason: draft.chapterReason,
+              aiNeedsChapterReview: draft.needsChapterReview,
+            });
+
             const dupCheck = findDuplicateMatches(db, {
-              grade: job.grade,
+              grade: chapterResult.grade,
               promptHtml: draft.promptHtml,
               options: draft.options,
             });
@@ -335,25 +617,49 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
 
             const reasons: string[] = [];
             if (draft.uncertainReason) reasons.push(draft.uncertainReason);
-            if (draft.hasFigure && !draft.figureBbox) {
-              reasons.push('شکل/نمودار در صفحه شناسایی شد؛ تصویر منبع را هنگام تأیید بررسی کنید.');
+            if (cropInfo.figureReasons.length > 0) reasons.push(...cropInfo.figureReasons);
+            if (chapterResult.needsReview && chapterResult.reason) {
+              reasons.push(`تشخیص فصل: ${chapterResult.reason}`);
             }
             if (isLikelyDup && dupCheck.bestMatch) {
               const pct = Math.round(dupCheck.bestMatch.similarity * 100);
               reasons.push(`احتمال تشابه ${pct}٪ با سؤال #${dupCheck.bestMatch.questionId}`);
             }
 
-            const needsReview = draft.needsReview || draft.hasFigure || isLikelyDup ? 1 : 0;
+            const dedupedReasons = Array.from(new Set(reasons.filter(Boolean)));
+            const needsReview =
+              draft.needsReview ||
+              cropInfo.figureNeedsReview ||
+              chapterResult.needsReview ||
+              (draft.hasFigure && !cropInfo.primaryUrl) ||
+              isLikelyDup
+                ? 1
+                : 0;
+
             const correctAnswerObj: Record<string, unknown> = {
               text: draft.correctAnswerText || '',
+              media: cropInfo.media,
+              chapterMeta: {
+                grade: chapterResult.grade,
+                chapter: chapterResult.chapter,
+                topic: chapterResult.topic || draft.topic || job.topic || '',
+                confidence: chapterResult.confidence,
+                source: chapterResult.source,
+                needsReview: chapterResult.needsReview,
+                reason: chapterResult.reason,
+                secondaryChapters: chapterResult.secondaryChapters,
+              },
               pdfMeta: {
                 hasFigure: draft.hasFigure,
                 figureDescription: draft.figureDescription,
                 figureBbox: draft.figureBbox,
+                figureCount: cropInfo.media.length,
+                figureNeedsReview: cropInfo.figureNeedsReview,
                 answerExtractedFromSource: draft.answerExtractedFromSource,
                 sourceDocTitle: job.doc_title,
                 pageNumber: page.page_number,
                 usedOcr: extraction.usedOcr,
+                modelUsed: extraction.modelUsed,
               },
             };
 
@@ -367,13 +673,14 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
             }
 
             const res = insertQuestion.run(
-              job.grade,
-              draft.chapter || job.chapter || 'فصل نامشخص',
+              chapterResult.grade,
+              chapterResult.chapter,
               job.lesson || 'ریاضی',
-              draft.topic || job.topic || '',
+              chapterResult.topic || draft.topic || job.topic || '',
               draft.type,
               draft.difficulty,
               draft.promptHtml,
+              cropInfo.primaryUrl,
               JSON.stringify(correctAnswerObj),
               draft.gradingRubric || '',
               draft.solutionExplanation || '',
@@ -382,7 +689,7 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
               page.page_number,
               sourcePageImageUrl,
               needsReview,
-              reasons.join(' | '),
+              dedupedReasons.join(' | '),
               dupCheck.contentHash,
               dupCheck.normalizedText,
               dupCheck.mathSignature,
@@ -399,12 +706,14 @@ export async function runPdfImportJob(jobId: number): Promise<void> {
             insertRevision.run(
               qId,
               job.created_by_profile_id,
-              `استخراج از صفحه ${page.page_number} فایل «${job.doc_title}»`,
+              `استخراج از صفحه ${page.page_number} فایل «${job.doc_title}» (${chapterResult.chapter} · اطمینان ${chapterResult.confidence}٪)`,
               JSON.stringify({
-                grade: job.grade,
-                chapter: draft.chapter,
+                grade: chapterResult.grade,
+                chapter: chapterResult.chapter,
+                chapterConfidence: chapterResult.confidence,
                 type: draft.type,
                 difficulty: draft.difficulty,
+                imageCount: cropInfo.media.length,
                 promptHtml: draft.promptHtml,
                 pageNumber: page.page_number,
               })

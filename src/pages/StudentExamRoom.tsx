@@ -18,6 +18,7 @@ import { GeometryDiagram } from '../components/GeometryDiagram';
 import { MathEditor } from '../components/MathEditor';
 import { MathRenderer } from '../components/MathRenderer';
 import { ProtectedImage } from '../components/ProtectedImage';
+import { QuestionFigureItem, QuestionFigures } from '../components/QuestionFigures';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import { apiFetch, uploadFileWithProgress } from '../utils/api';
@@ -48,6 +49,7 @@ interface StudentQuestion {
   type: string;
   promptHtml: string;
   imageUrl: string;
+  images?: QuestionFigureItem[];
   diagramJson: string;
   points: number;
   options?: Array<{ index: number; label: string }>;
@@ -195,20 +197,27 @@ export const StudentExamRoom: React.FC<{
         setUploadedFiles(initialFiles);
         uploadedClientIdsRef.current = new Set(initialFiles.map((f) => f.clientFileId));
 
-        // Pre-cache authenticated question images for active exam offline use
+        // Pre-cache authenticated question images (primary + all figures) for active exam offline use
         if (loadedFromNetwork && navigator.onLine) {
           for (const q of data.questions) {
-            if (q.imageUrl && q.imageUrl.startsWith('/api/question-images/')) {
-              getCachedQuestionImage(sessionId, q.imageUrl)
+            const urls = new Set<string>();
+            if (q.imageUrl && q.imageUrl.startsWith('/api/question-images/')) urls.add(q.imageUrl);
+            if (Array.isArray(q.images)) {
+              for (const img of q.images) {
+                if (img?.url && img.url.startsWith('/api/question-images/')) urls.add(img.url);
+              }
+            }
+            for (const url of urls) {
+              getCachedQuestionImage(sessionId, url)
                 .then(async (existing) => {
                   if (existing) return;
-                  const res = await fetch(q.imageUrl, {
+                  const res = await fetch(url, {
                     credentials: 'include',
                     headers: { 'X-Requested-With': 'XMLHttpRequest' },
                   });
                   if (res.ok) {
                     const blob = await res.blob();
-                    await saveCachedQuestionImage(sessionId, q.imageUrl, blob, blob.type || 'image/png');
+                    await saveCachedQuestionImage(sessionId, url, blob, blob.type || 'image/png');
                   }
                 })
                 .catch(() => {});
@@ -836,18 +845,27 @@ export const StudentExamRoom: React.FC<{
               </div>
             </div>
 
+            <QuestionFigures
+              images={currentQ.images}
+              fallbackImageUrl={currentQ.imageUrl}
+              placement="before"
+              offlineSessionId={sessionId}
+              zoomable
+              maxHeightClass="max-h-64"
+            />
+
             <div className="text-base leading-8 text-slate-900">
               <MathRenderer content={currentQ.promptHtml} />
             </div>
 
-            {currentQ.imageUrl && (
-              <ProtectedImage
-                src={currentQ.imageUrl}
-                alt="تصویر سؤال"
-                offlineSessionId={sessionId}
-                className="max-h-64 rounded-xl border border-slate-200"
-              />
-            )}
+            <QuestionFigures
+              images={currentQ.images}
+              fallbackImageUrl={currentQ.imageUrl}
+              placement="after"
+              offlineSessionId={sessionId}
+              zoomable
+              maxHeightClass="max-h-64"
+            />
 
             <GeometryDiagram diagramJson={currentQ.diagramJson} />
 

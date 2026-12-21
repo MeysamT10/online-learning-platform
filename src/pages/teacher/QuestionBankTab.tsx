@@ -1,10 +1,13 @@
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Copy,
   Edit3,
   Eye,
   FileText,
   Image as ImageIcon,
+  Loader2,
   Plus,
   RotateCcw,
   Search,
@@ -16,6 +19,7 @@ import { GeometryDiagram, GeometryDiagramEditor } from '../../components/Geometr
 import { MathEditor } from '../../components/MathEditor';
 import { MathRenderer } from '../../components/MathRenderer';
 import { ProtectedImage } from '../../components/ProtectedImage';
+import { QuestionFigures } from '../../components/QuestionFigures';
 import { apiFetch } from '../../utils/api';
 import {
   DIFFICULTY_LABELS,
@@ -28,7 +32,10 @@ import { ReviewQueuePanel } from './question-bank/ReviewQueuePanel';
 import {
   APPROVAL_STATUS_LABELS,
   BankStats,
+  CHAPTER_SOURCE_LABELS,
   CurriculumChapter,
+  QuestionChapterMeta,
+  QuestionMediaItem,
   SOURCE_TYPE_LABELS,
 } from './question-bank/types';
 
@@ -65,6 +72,8 @@ export interface QuestionItem {
   uncertainReason?: string;
   duplicateOfId?: number | null;
   duplicateSimilarity?: number;
+  images?: QuestionMediaItem[];
+  chapterMeta?: QuestionChapterMeta | null;
   options: Array<{ id?: number; label: string; isCorrect: boolean }>;
 }
 
@@ -120,6 +129,9 @@ export const QuestionBankTab: React.FC<{
   const [qDifficulty, setQDifficulty] = useState<QuestionItem['difficulty']>('medium');
   const [qPrompt, setQPrompt] = useState('');
   const [qImageUrl, setQImageUrl] = useState('');
+  const [qImages, setQImages] = useState<QuestionMediaItem[]>([]);
+  const [qChapterMeta, setQChapterMeta] = useState<QuestionChapterMeta | null>(null);
+  const [detectingChapter, setDetectingChapter] = useState(false);
   const [qDiagramJson, setQDiagramJson] = useState('');
   const [qOptions, setQOptions] = useState<Array<{ label: string; isCorrect: boolean }>>([
     { label: '', isCorrect: true },
@@ -228,15 +240,25 @@ export const QuestionBankTab: React.FC<{
     if (subTab === 'archive') loadArchiveAndRejected();
   }, [subTab, loadQuestions, loadArchiveAndRejected]);
 
+  const getChapterOptionsForGrade = (g: 7 | 8 | 9): string[] => {
+    const dbTitles = chapters
+      .filter((c) => c.grade === g && !c.isArchived)
+      .map((c) => c.title);
+    const merged = Array.from(new Set([...dbTitles, ...MATH_CHAPTERS_BY_GRADE[g]]));
+    return merged.length > 0 ? merged : MATH_CHAPTERS_BY_GRADE[g];
+  };
+
   const openNewQuestion = () => {
     setEditingId(null);
     setQGrade(7);
-    setQChapter(MATH_CHAPTERS_BY_GRADE[7][0]);
+    setQChapter(getChapterOptionsForGrade(7)[0]);
     setQTopic('');
     setQType('descriptive');
     setQDifficulty('medium');
     setQPrompt('');
     setQImageUrl('');
+    setQImages([]);
+    setQChapterMeta(null);
     setQDiagramJson('');
     setQOptions([
       { label: '', isCorrect: true },
@@ -267,7 +289,24 @@ export const QuestionBankTab: React.FC<{
     setQType(q.type);
     setQDifficulty(q.difficulty);
     setQPrompt(q.promptHtml);
-    setQImageUrl(q.imageUrl || '');
+    const existingMedia: QuestionMediaItem[] =
+      Array.isArray(q.images) && q.images.length > 0
+        ? q.images.map((m) => ({
+            url: m.url,
+            description: m.description || '',
+            placement: m.placement || 'after',
+            confidence: m.confidence,
+            bbox: m.bbox,
+            width: m.width,
+            height: m.height,
+            suspiciousBlank: m.suspiciousBlank,
+          }))
+        : q.imageUrl
+        ? [{ url: q.imageUrl, description: '', placement: 'after' }]
+        : [];
+    setQImages(existingMedia);
+    setQImageUrl(existingMedia[0]?.url || q.imageUrl || '');
+    setQChapterMeta(q.chapterMeta || null);
     setQDiagramJson(q.diagramJson || '');
     setQOptions(
       q.options?.length
@@ -319,9 +358,69 @@ export const QuestionBankTab: React.FC<{
         method: 'POST',
         body: fd,
       });
-      setQImageUrl(res.url);
+      setQImages((prev) => {
+        const next = [...prev, { url: res.url, description: '', placement: 'after' as const }];
+        setQImageUrl(next[0]?.url || '');
+        return next;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در بارگذاری تصویر');
+    }
+  };
+
+  const handleMoveImage = (idx: number, dir: -1 | 1) => {
+    setQImages((prev) => {
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[idx], copy[target]] = [copy[target], copy[idx]];
+      setQImageUrl(copy[0]?.url || '');
+      return copy;
+    });
+  };
+
+  const handleRemoveImage = (idx: number) => {
+    setQImages((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      setQImageUrl(next[0]?.url || '');
+      return next;
+    });
+  };
+
+  const handleDetectChapterForEditor = async () => {
+    if (!qPrompt.trim()) {
+      setError('ابتدا متن سؤال را وارد کنید تا فصل آن هوشمندانه تشخیص داده شود.');
+      return;
+    }
+    setError('');
+    setDetectingChapter(true);
+    try {
+      const res = await apiFetch<{
+        result: QuestionChapterMeta & { grade: 7 | 8 | 9; chapter: string; topic?: string };
+      }>('/api/teacher/bank/questions/detect-chapter', {
+        method: 'POST',
+        body: JSON.stringify({
+          promptHtml: qPrompt,
+          options: qType === 'mcq' ? qOptions.filter((o) => o.label.trim()) : [],
+          figureDescription: qImages.map((m) => m.description).filter(Boolean).join('، '),
+          imageUrl: qImages[0]?.url || qImageUrl || '',
+          grade: qGrade,
+        }),
+      });
+      const det = res.result;
+      setQGrade(det.grade);
+      setQChapter(det.chapter);
+      if (det.topic && !qTopic.trim()) setQTopic(det.topic);
+      setQChapterMeta(det);
+      setNotice(
+        `پیشنهاد هوشمند: پایه ${toPersianDigits(det.grade)} — ${det.chapter} (اطمینان ${toPersianDigits(
+          Math.round(det.confidence || 0)
+        )}٪)`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در تشخیص هوشمند فصل');
+    } finally {
+      setDetectingChapter(false);
     }
   };
 
@@ -334,6 +433,9 @@ export const QuestionBankTab: React.FC<{
     else if (qType === 'matching') correctAnswer = { pairs: qMatchingPairs.filter((p) => p.left.trim() && p.right.trim()) };
     else if (qType !== 'mcq') correctAnswer = { text: qCorrectText };
 
+    const normalizedImages = qImages.filter((m) => m.url && m.url.trim());
+    const primaryImageUrl = normalizedImages[0]?.url || qImageUrl || '';
+
     const body = {
       grade: qGrade,
       chapter: qChapter,
@@ -342,7 +444,9 @@ export const QuestionBankTab: React.FC<{
       type: qType,
       difficulty: qDifficulty,
       promptHtml: qPrompt,
-      imageUrl: qImageUrl,
+      imageUrl: primaryImageUrl,
+      images: normalizedImages,
+      chapterMeta: qChapterMeta,
       diagramJson: qDiagramJson,
       correctAnswer,
       gradingRubric: qRubric,
@@ -375,6 +479,7 @@ export const QuestionBankTab: React.FC<{
         setNotice('سؤال به بانک اضافه شد.');
       }
       setEditorOpen(false);
+      await loadBankMeta();
       await loadQuestions();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در ذخیره سؤال');
@@ -815,10 +920,41 @@ export const QuestionBankTab: React.FC<{
                             </span>
                           </>
                         )}
+                        {q.chapterMeta && typeof q.chapterMeta.confidence === 'number' && (
+                          <span
+                            className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                              q.chapterMeta.needsReview || q.chapterMeta.confidence < 75
+                                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            }`}
+                            title={
+                              q.chapterMeta.source
+                                ? CHAPTER_SOURCE_LABELS[q.chapterMeta.source] || q.chapterMeta.source
+                                : undefined
+                            }
+                          >
+                            اطمینان فصل: {toPersianDigits(Math.round(q.chapterMeta.confidence))}٪
+                            {q.chapterMeta.needsReview ? ' (بازبینی)' : ''}
+                          </span>
+                        )}
                       </div>
+                      <QuestionFigures
+                        images={q.images}
+                        fallbackImageUrl={q.imageUrl}
+                        placement="before"
+                        zoomable
+                        maxHeightClass="max-h-36"
+                      />
                       <div className="text-sm text-slate-900">
                         <MathRenderer content={q.promptHtml} />
                       </div>
+                      <QuestionFigures
+                        images={q.images}
+                        fallbackImageUrl={q.imageUrl}
+                        placement="after"
+                        zoomable
+                        maxHeightClass="max-h-36"
+                      />
                     </div>
                   </div>
 
@@ -879,19 +1015,41 @@ export const QuestionBankTab: React.FC<{
               </button>
             </div>
 
-            <div className="text-xs text-slate-500">
-              پایه {toPersianDigits(previewItem.grade)} · {previewItem.chapter} · {QUESTION_TYPE_LABELS[previewItem.type]} · {DIFFICULTY_LABELS[previewItem.difficulty]}
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span>
+                پایه {toPersianDigits(previewItem.grade)} · {previewItem.chapter} · {QUESTION_TYPE_LABELS[previewItem.type]} · {DIFFICULTY_LABELS[previewItem.difficulty]}
+              </span>
+              {previewItem.chapterMeta && typeof previewItem.chapterMeta.confidence === 'number' && (
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                    previewItem.chapterMeta.needsReview || previewItem.chapterMeta.confidence < 75
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  اطمینان فصل: {toPersianDigits(Math.round(previewItem.chapterMeta.confidence))}٪
+                </span>
+              )}
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm text-slate-900 space-y-3">
+              <QuestionFigures
+                images={previewItem.images}
+                fallbackImageUrl={previewItem.imageUrl}
+                placement="before"
+                zoomable
+                showMetaBadges
+                maxHeightClass="max-h-64"
+              />
               <MathRenderer content={previewItem.promptHtml} />
-              {previewItem.imageUrl && (
-                <ProtectedImage
-                  src={previewItem.imageUrl}
-                  alt="تصویر سؤال"
-                  className="max-h-60 rounded-lg border border-slate-200"
-                />
-              )}
+              <QuestionFigures
+                images={previewItem.images}
+                fallbackImageUrl={previewItem.imageUrl}
+                placement="after"
+                zoomable
+                showMetaBadges
+                maxHeightClass="max-h-64"
+              />
               <GeometryDiagram diagramJson={previewItem.diagramJson} />
             </div>
 
@@ -948,7 +1106,7 @@ export const QuestionBankTab: React.FC<{
                   onChange={(e) => {
                     const g = Number(e.target.value) as 7 | 8 | 9;
                     setQGrade(g);
-                    setQChapter(MATH_CHAPTERS_BY_GRADE[g][0]);
+                    setQChapter(getChapterOptionsForGrade(g)[0]);
                   }}
                   className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
                 >
@@ -958,13 +1116,31 @@ export const QuestionBankTab: React.FC<{
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">فصل کتاب ریاضی</label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-700">فصل کتاب ریاضی</label>
+                  <button
+                    type="button"
+                    onClick={handleDetectChapterForEditor}
+                    disabled={detectingChapter}
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    {detectingChapter ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    تشخیص هوشمند فصل
+                  </button>
+                </div>
                 <select
                   value={qChapter}
                   onChange={(e) => setQChapter(e.target.value)}
                   className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
                 >
-                  {MATH_CHAPTERS_BY_GRADE[qGrade].map((ch) => (
+                  {!getChapterOptionsForGrade(qGrade).includes(qChapter) && qChapter && (
+                    <option value={qChapter}>{qChapter}</option>
+                  )}
+                  {getChapterOptionsForGrade(qGrade).map((ch) => (
                     <option key={ch} value={ch}>
                       {ch}
                     </option>
@@ -982,6 +1158,24 @@ export const QuestionBankTab: React.FC<{
                 />
               </div>
             </div>
+
+            {qChapterMeta && (qChapterMeta.needsReview || qChapterMeta.reason) && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-[11px] space-y-0.5 ${
+                  qChapterMeta.needsReview
+                    ? 'border-amber-300 bg-amber-50 text-amber-900'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                }`}
+              >
+                <div className="font-semibold">
+                  اطمینان تشخیص فصل: {toPersianDigits(Math.round(qChapterMeta.confidence || 0))}٪
+                  {qChapterMeta.source
+                    ? ` · ${CHAPTER_SOURCE_LABELS[qChapterMeta.source] || qChapterMeta.source}`
+                    : ''}
+                </div>
+                {qChapterMeta.reason && <div>{qChapterMeta.reason}</div>}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
@@ -1029,31 +1223,111 @@ export const QuestionBankTab: React.FC<{
               <MathEditor value={qPrompt} onChange={setQPrompt} rows={3} />
             </div>
 
-            {/* Question Image + Geometry Diagram */}
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                <ImageIcon className="h-4 w-4 text-blue-700" />
-                <span>درج تصویر برای سؤال</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) handleImageUpload(f);
-                  }}
-                />
-              </label>
-              {qImageUrl && (
-                <div className="flex items-center gap-2">
-                  <ProtectedImage src={qImageUrl} alt="تصویر سؤال" className="h-12 rounded-lg border" />
-                  <button
-                    type="button"
-                    onClick={() => setQImageUrl('')}
-                    className="text-xs text-rose-600 underline"
-                  >
-                    حذف تصویر
-                  </button>
+            {/* Multi-Image / Figures Manager + Geometry Diagram */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-bold text-slate-800">تصاویر و شکل‌های مرتبط با سؤال</span>
+                  <p className="text-[10px] text-slate-500">
+                    امکان ثبت چند شکل، تعیین موقعیت (قبل/بعد از متن)، تغییر ترتیب و بزرگ‌نمایی وجود دارد.
+                  </p>
+                </div>
+                <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-100">
+                  <ImageIcon className="h-4 w-4" />
+                  <span>افزودن تصویر جدید</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleImageUpload(f);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {qImages.length > 0 && (
+                <div className="space-y-2">
+                  {qImages.map((img, idx) => (
+                    <div
+                      key={`${img.url}-${idx}`}
+                      className="flex flex-col sm:flex-row sm:items-center gap-3 rounded-xl border border-slate-200 bg-white p-2.5"
+                    >
+                      <ProtectedImage
+                        src={img.url}
+                        alt={img.description || `تصویر ${toPersianDigits(idx + 1)}`}
+                        caption={img.description || `تصویر ${toPersianDigits(idx + 1)}`}
+                        zoomable
+                        paperSurface
+                        className="h-16 w-20 object-contain"
+                      />
+                      <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={img.description || ''}
+                          onChange={(e) =>
+                            setQImages((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, description: e.target.value } : item
+                              )
+                            )
+                          }
+                          placeholder="توضیح شکل (مثلاً: نمودار ون)"
+                          className="h-8 rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                        />
+                        <select
+                          value={img.placement || 'after'}
+                          onChange={(e) =>
+                            setQImages((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? {
+                                      ...item,
+                                      placement: e.target.value as 'before' | 'after' | 'inline',
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          className="h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs"
+                        >
+                          <option value="before">قبل از متن سؤال</option>
+                          <option value="after">بعد از متن سؤال</option>
+                          <option value="inline">درون/همراه متن</option>
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveImage(idx, -1)}
+                          disabled={idx === 0}
+                          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                          title="انتقال به بالا"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveImage(idx, 1)}
+                          disabled={idx === qImages.length - 1}
+                          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                          title="انتقال به پایین"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveImage(idx)}
+                          className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-700 hover:bg-rose-100"
+                          title="حذف تصویر"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -1397,7 +1671,7 @@ export const QuestionBankTab: React.FC<{
                 onChange={(e) => {
                   const g = Number(e.target.value) as 7 | 8 | 9;
                   setAiGrade(g);
-                  setAiChapter(MATH_CHAPTERS_BY_GRADE[g][0]);
+                  setAiChapter(getChapterOptionsForGrade(g)[0]);
                 }}
                 className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
               >
@@ -1410,7 +1684,7 @@ export const QuestionBankTab: React.FC<{
                 onChange={(e) => setAiChapter(e.target.value)}
                 className="h-10 rounded-xl border border-slate-300 bg-white px-3 text-xs"
               >
-                {MATH_CHAPTERS_BY_GRADE[aiGrade].map((ch) => (
+                {getChapterOptionsForGrade(aiGrade).map((ch) => (
                   <option key={ch} value={ch}>
                     {ch}
                   </option>

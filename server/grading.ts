@@ -18,6 +18,7 @@ export interface VariantQuestionPayload {
   type: string;
   promptHtml: string;
   imageUrl: string;
+  images?: Array<{ url: string; description?: string; placement?: 'before' | 'after' | 'inline' }>;
   diagramJson: string;
   points: number;
   options?: Array<{ id?: number; label: string; isCorrect?: boolean }>;

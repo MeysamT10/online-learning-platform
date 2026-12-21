@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { GeometryDiagram } from '../components/GeometryDiagram';
 import { MathRenderer } from '../components/MathRenderer';
 import { ProtectedImage } from '../components/ProtectedImage';
+import { QuestionFigureItem, QuestionFigures } from '../components/QuestionFigures';
 import { apiFetch } from '../utils/api';
 import { formatJalaliDateTime, QUESTION_TYPE_LABELS, toPersianDigits } from '../utils/persian';
 
@@ -11,6 +12,7 @@ interface ResultItem {
   type: string;
   promptHtml: string;
   imageUrl: string;
+  images?: QuestionFigureItem[];
   diagramJson: string;
   options?: Array<{ index: number; label: string; isCorrect?: boolean }>;
   correctAnswer?: string;
@@ -97,12 +99,23 @@ export const StudentResultView: React.FC<{ sessionId: number; onBack: () => void
                       </span>
                     </div>
 
+                    <QuestionFigures
+                      images={item.images}
+                      fallbackImageUrl={item.imageUrl}
+                      placement="before"
+                      zoomable
+                      maxHeightClass="max-h-56"
+                    />
                     <div className="text-sm text-slate-900">
                       <MathRenderer content={item.promptHtml} />
                     </div>
-                    {item.imageUrl && (
-                      <ProtectedImage src={item.imageUrl} alt="تصویر سؤال" className="max-h-56 rounded-lg border" />
-                    )}
+                    <QuestionFigures
+                      images={item.images}
+                      fallbackImageUrl={item.imageUrl}
+                      placement="after"
+                      zoomable
+                      maxHeightClass="max-h-56"
+                    />
                     <GeometryDiagram diagramJson={item.diagramJson} />
 
                     <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-2">

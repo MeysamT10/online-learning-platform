@@ -91,10 +91,53 @@ export interface QuestionRevisionItem {
   actor_name: string | null;
 }
 
+export interface QuestionMediaItem {
+  url: string;
+  description?: string;
+  placement?: 'before' | 'after' | 'inline';
+  confidence?: number;
+  bbox?: { x: number; y: number; w: number; h: number } | null;
+  width?: number;
+  height?: number;
+  suspiciousBlank?: boolean;
+}
+
+export interface QuestionChapterMeta {
+  grade?: 7 | 8 | 9;
+  chapter?: string;
+  topic?: string;
+  confidence?: number;
+  source?:
+    | 'auto_ai'
+    | 'auto_hybrid'
+    | 'auto_lexicon'
+    | 'teacher_manual'
+    | 'ai_plus_lexicon'
+    | 'lexicon_only'
+    | 'ai_only'
+    | 'teacher_override'
+    | 'fallback';
+  needsReview?: boolean;
+  reason?: string;
+  secondaryChapters?: Array<{ grade: 7 | 8 | 9; chapter: string; score: number }>;
+}
+
 export const SOURCE_TYPE_LABELS: Record<string, string> = {
   manual: 'دستی (معلم)',
   pdf_extracted: 'استخراج از PDF',
   ai_generated: 'پیشنهاد هوش مصنوعی',
+};
+
+export const CHAPTER_SOURCE_LABELS: Record<string, string> = {
+  auto_hybrid: 'هوش مصنوعی + تطبیق واژگان کتاب',
+  auto_ai: 'تشخیص هوش مصنوعی',
+  auto_lexicon: 'تطبیق واژگان و فرمول کتاب',
+  teacher_manual: 'تنظیم‌شده توسط معلم',
+  ai_plus_lexicon: 'هوش مصنوعی + تطبیق واژگان کتاب',
+  lexicon_only: 'تطبیق واژگان و فرمول کتاب',
+  ai_only: 'تشخیص هوش مصنوعی',
+  teacher_override: 'انتخاب دستی هنگام آپلود',
+  fallback: 'پیش‌فرض (نیازمند بررسی)',
 };
 
 export const APPROVAL_STATUS_LABELS: Record<string, string> = {

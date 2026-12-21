@@ -5,15 +5,23 @@ import multer from 'multer';
 import path from 'path';
 import { z } from 'zod';
 import { authenticateRequest, logAudit, requireTeacher } from '../auth.ts';
+import { detectQuestionChapterWithAi } from '../ai.ts';
+import {
+  buildCurriculumCatalogPrompt,
+  loadActiveCurriculumChapters,
+  resolvePerQuestionChapter,
+} from '../chapterClassifier.ts';
 import { db, UPLOAD_DIR } from '../db.ts';
 import { findDuplicateMatches } from '../duplicateDetection.ts';
 import {
   assertInsideUploadDir,
   computeFileSha256,
+  cropRegionFromSourcePage,
   getJobDetails,
   getPdfPageCount,
   isValidPdfFile,
   PDFS_DIR,
+  QUESTION_IMAGES_DIR,
   renderPdfPageToPng,
   SOURCE_PAGES_DIR,
   startPdfImportJobAsync,
@@ -54,6 +62,41 @@ function formatQuestionRow(r: Record<string, unknown>, options: Array<{ id: numb
   } catch {
     correctAnswer = {};
   }
+  const primaryImageUrl = String(r.image_url || '');
+  const rawMedia = Array.isArray(correctAnswer.media)
+    ? (correctAnswer.media as Array<Record<string, unknown>>)
+    : [];
+  const images = rawMedia
+    .filter((m) => typeof m?.url === 'string' && String(m.url).startsWith('/api/question-images/'))
+    .map((m) => ({
+      url: String(m.url),
+      description: String(m.description || ''),
+      placement: (m.placement === 'before' || m.placement === 'inline' ? m.placement : 'after') as
+        | 'before'
+        | 'after'
+        | 'inline',
+      confidence: Number.isFinite(Number(m.confidence)) ? Number(m.confidence) : 100,
+      width: m.width ? Number(m.width) : undefined,
+      height: m.height ? Number(m.height) : undefined,
+      suspiciousBlank: Boolean(m.suspiciousBlank),
+    }));
+  if (primaryImageUrl && !images.some((img) => img.url === primaryImageUrl)) {
+    images.unshift({
+      url: primaryImageUrl,
+      description: String((correctAnswer.pdfMeta as Record<string, unknown> | undefined)?.figureDescription || ''),
+      placement: 'after',
+      confidence: 100,
+      width: undefined,
+      height: undefined,
+      suspiciousBlank: false,
+    });
+  }
+
+  const chapterMeta =
+    correctAnswer.chapterMeta && typeof correctAnswer.chapterMeta === 'object'
+      ? (correctAnswer.chapterMeta as Record<string, unknown>)
+      : null;
+
   return {
     id: Number(r.id),
     grade: Number(r.grade),
@@ -63,7 +106,9 @@ function formatQuestionRow(r: Record<string, unknown>, options: Array<{ id: numb
     type: String(r.type),
     difficulty: String(r.difficulty),
     promptHtml: String(r.prompt_html || ''),
-    imageUrl: String(r.image_url || ''),
+    imageUrl: primaryImageUrl || images[0]?.url || '',
+    images,
+    chapterMeta,
     diagramJson: String(r.diagram_json || ''),
     correctAnswer,
     gradingRubric: String(r.grading_rubric || ''),
@@ -431,7 +476,7 @@ router.get('/source-documents/:id/pages/:pageNum/image', async (req, res) => {
         res.status(404).json({ error: 'فایل PDF روی سرور موجود نیست.' });
         return;
       }
-      await renderPdfPageToPng(pdfAbsPath, pageNum, pngPath, 150);
+      await renderPdfPageToPng(pdfAbsPath, pageNum, pngPath, 220);
     }
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -440,6 +485,96 @@ router.get('/source-documents/:id/pages/:pageNum/image', async (req, res) => {
     res.sendFile(pngPath);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'خطا در نمایش تصویر صفحه.' });
+  }
+});
+
+const manualCropSchema = z.object({
+  x: z.number().min(0).max(990),
+  y: z.number().min(0).max(990),
+  w: z.number().min(15).max(1000),
+  h: z.number().min(15).max(1000),
+  description: z.string().max(300).optional().default(''),
+  placement: z.enum(['before', 'after', 'inline']).optional().default('after'),
+  questionId: z.number().int().positive().optional(),
+});
+
+router.post('/source-documents/:id/pages/:pageNum/crop', async (req, res) => {
+  const docId = Number(req.params.id);
+  const pageNum = Number(req.params.pageNum);
+  const parsed = manualCropSchema.safeParse(req.body);
+  if (!Number.isInteger(docId) || docId <= 0 || !Number.isInteger(pageNum) || pageNum <= 0 || !parsed.success) {
+    res.status(400).json({ error: 'مختصات برش یا شناسه صفحه نامعتبر است.' });
+    return;
+  }
+
+  try {
+    const cropped = await cropRegionFromSourcePage({
+      sourceDocumentId: docId,
+      pageNumber: pageNum,
+      bbox: {
+        x: parsed.data.x,
+        y: parsed.data.y,
+        w: Math.min(parsed.data.w, 1000 - parsed.data.x),
+        h: Math.min(parsed.data.h, 1000 - parsed.data.y),
+      },
+      description: parsed.data.description,
+      placement: parsed.data.placement,
+    });
+
+    if (parsed.data.questionId) {
+      const qRow = db
+        .prepare(`SELECT id, image_url, correct_answer_json FROM questions WHERE id = ?`)
+        .get(parsed.data.questionId) as { id: number; image_url: string; correct_answer_json: string } | undefined;
+      if (qRow) {
+        let ca: Record<string, unknown> = {};
+        try {
+          ca = JSON.parse(qRow.correct_answer_json || '{}');
+        } catch {
+          ca = {};
+        }
+        const media = Array.isArray(ca.media) ? [...(ca.media as Array<Record<string, unknown>>)] : [];
+        media.push({
+          url: cropped.url,
+          description: cropped.description,
+          placement: cropped.placement,
+          confidence: 100,
+          bbox: cropped.bbox,
+          width: cropped.width,
+          height: cropped.height,
+          suspiciousBlank: cropped.suspiciousBlank,
+        });
+        ca.media = media;
+        const primaryUrl = qRow.image_url || cropped.url;
+        db.prepare(`UPDATE questions SET image_url = ?, correct_answer_json = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          primaryUrl,
+          JSON.stringify(ca),
+          qRow.id
+        );
+        db.prepare(
+          `INSERT INTO question_revisions (question_id, actor_profile_id, action, summary, snapshot_json)
+           VALUES (?, ?, 'figure_cropped', ?, ?)`
+        ).run(
+          qRow.id,
+          req.user!.profileId,
+          `برش دستی شکل از صفحه ${pageNum} فایل منبع #${docId}`,
+          JSON.stringify({ url: cropped.url, description: cropped.description })
+        );
+      }
+    }
+
+    res.status(201).json({
+      image: {
+        url: cropped.url,
+        description: cropped.description,
+        placement: cropped.placement,
+        confidence: 100,
+        width: cropped.width,
+        height: cropped.height,
+        suspiciousBlank: cropped.suspiciousBlank,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'خطا در برش تصویر از صفحه منبع.' });
   }
 });
 
@@ -919,6 +1054,198 @@ router.post('/questions/:id/duplicate', (req, res) => {
   })();
 
   res.status(201).json({ id: newId });
+});
+
+// =====================================
+// Smart Per-Question Chapter Detection
+// =====================================
+router.post('/questions/detect-chapter', async (req, res) => {
+  const promptHtml = String(req.body?.promptHtml || '').trim();
+  if (!promptHtml) {
+    res.status(400).json({ error: 'متن سؤال برای تشخیص فصل الزامی است.' });
+    return;
+  }
+  const preferredGradeRaw = Number(req.body?.grade);
+  const preferredGrade: 7 | 8 | 9 | null =
+    preferredGradeRaw === 7 || preferredGradeRaw === 8 || preferredGradeRaw === 9
+      ? preferredGradeRaw
+      : null;
+  const optionsText = Array.isArray(req.body?.options)
+    ? req.body.options
+        .map((o: unknown) => (typeof o === 'string' ? o : String((o as { label?: unknown })?.label || '')))
+        .filter(Boolean)
+        .join(' | ')
+    : '';
+  const figureDescription = String(req.body?.figureDescription || '').trim();
+  const imageUrl = String(req.body?.imageUrl || '').trim();
+
+  let imageBuffer: Buffer | null = null;
+  let imageMimeType = 'image/png';
+  if (imageUrl.startsWith('/api/question-images/')) {
+    const safeName = path.basename(imageUrl);
+    const absPath = path.resolve(QUESTION_IMAGES_DIR, safeName);
+    if (absPath.startsWith(QUESTION_IMAGES_DIR + path.sep) && fs.existsSync(absPath)) {
+      imageBuffer = fs.readFileSync(absPath);
+      if (safeName.toLowerCase().endsWith('.jpg') || safeName.toLowerCase().endsWith('.jpeg')) {
+        imageMimeType = 'image/jpeg';
+      } else if (safeName.toLowerCase().endsWith('.webp')) {
+        imageMimeType = 'image/webp';
+      }
+    }
+  }
+
+  const activeChapters = loadActiveCurriculumChapters(db);
+  const catalog = buildCurriculumCatalogPrompt(activeChapters, preferredGrade);
+
+  let aiRes: Awaited<ReturnType<typeof detectQuestionChapterWithAi>> | null = null;
+  try {
+    aiRes = await detectQuestionChapterWithAi({
+      promptText: promptHtml,
+      optionsText,
+      figureDescription,
+      preferredGrade,
+      curriculumCatalogPrompt: catalog,
+      imageBuffer,
+      imageMimeType,
+    });
+  } catch {
+    // Graceful fallback to deterministic DB-grounded lexicon classification
+    aiRes = null;
+  }
+
+  const resolved = resolvePerQuestionChapter({
+    chapters: activeChapters,
+    promptText: promptHtml,
+    optionsText,
+    figureDescription,
+    preferredGrade,
+    aiDetectedGrade: aiRes?.detectedGrade ?? null,
+    aiDetectedChapter: aiRes?.detectedChapter ?? '',
+    aiTopic: aiRes?.topic ?? '',
+    aiConfidence: aiRes?.confidence ?? null,
+    aiSecondaryChapters: aiRes?.secondaryChapters ?? [],
+    aiChapterReason: aiRes?.reason ?? '',
+    aiNeedsChapterReview: aiRes?.needsChapterReview ?? false,
+  });
+
+  res.json({ result: resolved });
+});
+
+router.post('/questions/:id/redetect-chapter', async (req, res) => {
+  const qId = Number(req.params.id);
+  const row = db.prepare(`SELECT * FROM questions WHERE id = ?`).get(qId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'سؤال یافت نشد.' });
+    return;
+  }
+  const opts = (
+    db.prepare(`SELECT label FROM question_options WHERE question_id = ? ORDER BY option_order ASC`).all(qId) as Array<{
+      label: string;
+    }>
+  ).map((o) => o.label);
+
+  let ca: Record<string, unknown> = {};
+  try {
+    ca = JSON.parse(String(row.correct_answer_json || '{}'));
+  } catch {
+    ca = {};
+  }
+  const pdfMeta = (ca.pdfMeta || {}) as Record<string, unknown>;
+  const mediaList = Array.isArray(ca.media) ? (ca.media as Array<Record<string, unknown>>) : [];
+  const figureDescription = [
+    String(pdfMeta.figureDescription || ''),
+    ...mediaList.map((m) => String(m?.description || '')),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  let imageBuffer: Buffer | null = null;
+  let imageMimeType = 'image/png';
+  const primaryUrl = String(row.image_url || '');
+  if (primaryUrl.startsWith('/api/question-images/')) {
+    const safeName = path.basename(primaryUrl);
+    const absPath = path.resolve(QUESTION_IMAGES_DIR, safeName);
+    if (absPath.startsWith(QUESTION_IMAGES_DIR + path.sep) && fs.existsSync(absPath)) {
+      imageBuffer = fs.readFileSync(absPath);
+      if (safeName.toLowerCase().endsWith('.jpg') || safeName.toLowerCase().endsWith('.jpeg')) {
+        imageMimeType = 'image/jpeg';
+      } else if (safeName.toLowerCase().endsWith('.webp')) {
+        imageMimeType = 'image/webp';
+      }
+    }
+  }
+
+  const activeChapters = loadActiveCurriculumChapters(db);
+  const rawGrade = Number(row.grade);
+  const preferredGrade: 7 | 8 | 9 | null = rawGrade === 7 || rawGrade === 8 || rawGrade === 9 ? rawGrade : null;
+  const catalog = buildCurriculumCatalogPrompt(activeChapters, preferredGrade);
+
+  let aiRes: Awaited<ReturnType<typeof detectQuestionChapterWithAi>> | null = null;
+  try {
+    aiRes = await detectQuestionChapterWithAi({
+      promptText: String(row.prompt_html || ''),
+      optionsText: opts.join(' | '),
+      figureDescription,
+      preferredGrade,
+      curriculumCatalogPrompt: catalog,
+      imageBuffer,
+      imageMimeType,
+    });
+  } catch {
+    aiRes = null;
+  }
+
+  const resolved = resolvePerQuestionChapter({
+    chapters: activeChapters,
+    promptText: String(row.prompt_html || ''),
+    optionsText: opts.join(' | '),
+    figureDescription,
+    preferredGrade,
+    aiDetectedGrade: aiRes?.detectedGrade ?? null,
+    aiDetectedChapter: aiRes?.detectedChapter ?? '',
+    aiTopic: aiRes?.topic ?? String(row.topic || ''),
+    aiConfidence: aiRes?.confidence ?? null,
+    aiSecondaryChapters: aiRes?.secondaryChapters ?? [],
+    aiChapterReason: aiRes?.reason ?? '',
+    aiNeedsChapterReview: aiRes?.needsChapterReview ?? false,
+  });
+
+  ca.chapterMeta = resolved;
+  const updatedReason = resolved.needsReview
+    ? [String(row.uncertain_reason || '').trim(), `تشخیص فصل: ${resolved.reason}`]
+        .filter(Boolean)
+        .filter((v, i, a) => a.indexOf(v) === i)
+        .join(' | ')
+    : String(row.uncertain_reason || '');
+
+  db.prepare(
+    `UPDATE questions
+     SET grade = ?, chapter = ?, topic = ?, correct_answer_json = ?,
+         needs_review = CASE WHEN ? = 1 THEN 1 ELSE needs_review END,
+         uncertain_reason = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    resolved.grade,
+    resolved.chapter,
+    resolved.topic || String(row.topic || ''),
+    JSON.stringify(ca),
+    resolved.needsReview ? 1 : 0,
+    updatedReason,
+    qId
+  );
+
+  db.prepare(
+    `INSERT INTO question_revisions (question_id, actor_profile_id, action, summary, snapshot_json)
+     VALUES (?, ?, 'chapter_redetected', ?, ?)`
+  ).run(
+    qId,
+    req.user!.profileId,
+    `تشخیص مجدد فصل: پایه ${resolved.grade} - ${resolved.chapter} (${resolved.confidence}٪)`,
+    JSON.stringify(resolved)
+  );
+
+  res.json({ result: resolved });
 });
 
 export default router;

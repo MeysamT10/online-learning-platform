@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
+import { ImageLightbox } from '../../../components/ImageLightbox';
 import { apiFetch } from '../../../utils/api';
 import { toPersianDigits } from '../../../utils/persian';
 import {
@@ -66,9 +67,10 @@ export const PdfSourcesPanel: React.FC<PdfSourcesPanelProps> = ({
 
   const gradeChapters = chapters.filter((c) => c.grade === grade && !c.isArchived);
 
+  // If teacher switches grade and previously picked a chapter not in this grade, fall back to per-question auto-detect.
   useEffect(() => {
-    if (!chapter && gradeChapters.length > 0) {
-      setChapter(gradeChapters[0].title);
+    if (chapter && !gradeChapters.some((c) => c.title === chapter)) {
+      setChapter('');
     }
   }, [grade, chapters]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -279,8 +281,7 @@ export const PdfSourcesPanel: React.FC<PdfSourcesPanelProps> = ({
               onChange={(e) => {
                 const g = Number(e.target.value) as 7 | 8 | 9;
                 setGrade(g);
-                const first = chapters.find((c) => c.grade === g && !c.isArchived);
-                setChapter(first ? first.title : '');
+                setChapter('');
               }}
               className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
             >
@@ -301,17 +302,20 @@ export const PdfSourcesPanel: React.FC<PdfSourcesPanelProps> = ({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">فصل پیش‌فرض</label>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">تشخیص فصل</label>
             <select
               value={chapter}
               onChange={(e) => setChapter(e.target.value)}
               className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-xs"
             >
-              <option value="">تشخیص خودکار از متن PDF</option>
+              <option value="">تشخیص خودکار فصل برای هر سؤال (پیشنهادی)</option>
               {gradeChapters.map((c) => (
                 <option key={c.id} value={c.title}>{c.title}</option>
               ))}
             </select>
+            <p className="mt-1 text-[10px] leading-4 text-slate-500">
+              در فایل‌های چندفصلی، این گزینه را روی «تشخیص خودکار» بگذارید تا فصل و پایه هر سؤال جداگانه تعیین شود.
+            </p>
           </div>
 
           <div>
@@ -603,29 +607,14 @@ export const PdfSourcesPanel: React.FC<PdfSourcesPanelProps> = ({
         </div>
       )}
 
-      {/* Rendered Page Image Preview */}
+      {/* Rendered Page Image Preview (Zoomable Lightbox) */}
       {previewPageImg && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4">
-          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
-              <span className="text-sm font-bold text-slate-900">{previewPageImg.title}</span>
-              <button
-                type="button"
-                onClick={() => setPreviewPageImg(null)}
-                className="rounded-lg border border-slate-200 p-1.5 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto bg-slate-100 p-4 text-center">
-              <img
-                src={previewPageImg.url}
-                alt={previewPageImg.title}
-                className="mx-auto max-w-full rounded-lg border border-slate-300 bg-white shadow"
-              />
-            </div>
-          </div>
-        </div>
+        <ImageLightbox
+          src={previewPageImg.url}
+          alt={previewPageImg.title}
+          caption={previewPageImg.title}
+          onClose={() => setPreviewPageImg(null)}
+        />
       )}
 
       {/* Confirm Delete Modal */}

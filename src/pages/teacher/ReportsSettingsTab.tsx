@@ -1,5 +1,6 @@
 import {
   DatabaseBackup,
+  Download,
   FileSpreadsheet,
   Printer,
   Save,
@@ -7,7 +8,9 @@ import {
   Upload,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
+import { AutoBackupPanel } from '../../components/AutoBackupPanel';
 import { MathRenderer } from '../../components/MathRenderer';
+import { RosterMergePreviewPanel } from '../../components/RosterMergePreviewPanel';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetch, downloadAuthorizedFile } from '../../utils/api';
 import { formatJalaliDateTime, QUESTION_TYPE_LABELS, toPersianDigits } from '../../utils/persian';
@@ -69,6 +72,14 @@ interface BackupRow {
   created_at: string;
 }
 
+interface SavedBackupFile {
+  folder: string;
+  filename: string;
+  sizeBytes: number;
+  checksum: string;
+  createdAt: string;
+}
+
 export const ReportsSettingsTab: React.FC = () => {
   const { settings, refreshStatus } = useAuth();
   const [subTab, setSubTab] = useState<'reports' | 'settings' | 'backups'>('reports');
@@ -76,6 +87,7 @@ export const ReportsSettingsTab: React.FC = () => {
   const [reports, setReports] = useState<ReportsOverview | null>(null);
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
   const [backups, setBackups] = useState<BackupRow[]>([]);
+  const [savedBackups, setSavedBackups] = useState<SavedBackupFile[]>([]);
   const [storageInfo, setStorageInfo] = useState<{
     dataDir: string;
     uploadDir: string;
@@ -103,10 +115,11 @@ export const ReportsSettingsTab: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     try {
-      const [rep, lg, bk, st] = await Promise.all([
+      const [rep, lg, bk, sb, st] = await Promise.all([
         apiFetch<ReportsOverview>('/api/teacher/reports/overview'),
         apiFetch<{ logs: AuditLogRow[] }>('/api/teacher/audit-logs'),
         apiFetch<{ backups: BackupRow[] }>('/api/teacher/backups'),
+        apiFetch<{ files: SavedBackupFile[] }>('/api/teacher/backups/saved').catch(() => ({ files: [] })),
         apiFetch<{
           dataDir: string;
           uploadDir: string;
@@ -117,6 +130,7 @@ export const ReportsSettingsTab: React.FC = () => {
       setReports(rep);
       setLogs(lg.logs);
       setBackups(bk.backups);
+      setSavedBackups(sb.files);
       setStorageInfo(st);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در دریافت گزارش‌ها');
@@ -181,6 +195,19 @@ export const ReportsSettingsTab: React.FC = () => {
       loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطا در تهیه پشتیبان');
+    }
+  };
+
+  const handleDownloadSavedBackup = async (item: SavedBackupFile) => {
+    setError('');
+    try {
+      await downloadAuthorizedFile(
+        `/api/teacher/backups/saved/${encodeURIComponent(item.folder)}/${encodeURIComponent(item.filename)}/download`,
+        item.filename
+      );
+      setNotice(`فایل پشتیبان ${item.filename} با موفقیت دانلود شد.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در دانلود فایل پشتیبان');
     }
   };
 
@@ -516,6 +543,8 @@ export const ReportsSettingsTab: React.FC = () => {
       {/* BACKUPS & AUDIT LOGS VIEW */}
       {subTab === 'backups' && (
         <div className="space-y-5">
+          <AutoBackupPanel />
+
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -567,6 +596,46 @@ export const ReportsSettingsTab: React.FC = () => {
               </div>
             )}
 
+            {savedBackups.length > 0 && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-2.5">
+                <div className="text-xs font-bold text-emerald-900">
+                  فایل‌های پشتیبان تأییدشده آماده دانلود
+                </div>
+                <div className="space-y-2">
+                  {savedBackups.map((item) => (
+                    <div
+                      key={`${item.folder}/${item.filename}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2.5 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-mono font-semibold text-slate-900 break-all" dir="ltr">
+                          {item.filename}
+                        </div>
+                        <div className="text-slate-500">
+                          حجم: {toPersianDigits(item.sizeBytes)} بایت
+                          {' · '}
+                          {formatJalaliDateTime(item.createdAt)}
+                        </div>
+                        {item.checksum && (
+                          <div className="font-mono text-[11px] text-slate-400 break-all" dir="ltr">
+                            SHA-256: {item.checksum}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSavedBackup(item)}
+                        className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        دانلود ZIP
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {backups.length > 0 && (
               <div className="overflow-x-auto">
                 <table className="w-full text-right text-xs">
@@ -590,6 +659,8 @@ export const ReportsSettingsTab: React.FC = () => {
               </div>
             )}
           </div>
+
+          <RosterMergePreviewPanel onMerged={loadAll} />
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
             <h3 className="text-sm font-bold text-slate-900">گزارش رویدادهای مهم سامانه</h3>
